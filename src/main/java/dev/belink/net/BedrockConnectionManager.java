@@ -31,6 +31,11 @@ import org.cloudburstmc.protocol.bedrock.packet.ResourcePackStackPacket;
 import org.cloudburstmc.protocol.bedrock.packet.ResourcePacksInfoPacket;
 import org.cloudburstmc.protocol.bedrock.packet.ServerToClientHandshakePacket;
 import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket;
+import org.cloudburstmc.protocol.bedrock.packet.ItemComponentPacket;
+import org.cloudburstmc.protocol.bedrock.data.definitions.BlockDefinition;
+import org.cloudburstmc.protocol.bedrock.data.definitions.ItemDefinition;
+import org.cloudburstmc.protocol.common.DefinitionRegistry;
+import org.cloudburstmc.protocol.common.SimpleDefinitionRegistry;
 import org.cloudburstmc.protocol.common.PacketSignal;
 
 import javax.crypto.KeyAgreement;
@@ -454,6 +459,7 @@ public final class BedrockConnectionManager {
 
 		@Override
 		public PacketSignal handle(StartGamePacket packet) {
+			installBlockDefinitions(packet);
 			dimensionId = packet.getDimensionId();
 			setStatus(State.IN_GAME, "Connected to " + connectedAddress + " — world translation coming in a later milestone.");
 			BeLink.LOGGER.info("StartGame from {}: dimension={}, gamemode={}, seed={}",
@@ -465,6 +471,52 @@ public final class BedrockConnectionManager {
 				} catch (RuntimeException e) {
 					BeLink.LOGGER.warn("StartGame listener failed: {}", e.getMessage());
 				}
+			}
+			return PacketSignal.HANDLED;
+		}
+
+		/**
+		 * Populates the codec helper's block definition registry from the
+		 * session palette (embedded canonical palette, or the StartGame one
+		 * when present). Without this, packets carrying block runtime ids
+		 * (UpdateBlock, item descriptors, ...) fail to decode with NPEs.
+		 */
+		private void installBlockDefinitions(StartGamePacket packet) {
+			try {
+				if (boundSession == null) {
+					return;
+				}
+				BlockPalette palette = BlockPalette.fromStartGame(packet.getBlockPalette());
+				if (palette.size() == 0) {
+					palette = BlockPalette.embedded();
+				}
+				boolean hashed = packet.isBlockNetworkIdsHashed();
+				DefinitionRegistry<BlockDefinition> registry = SimpleDefinitionRegistry
+					.<BlockDefinition>builder()
+					.addAll(palette.toBlockDefinitions(hashed))
+					.build();
+				boundSession.getPeer().getCodecHelper().setBlockDefinitions(registry);
+				BeLink.LOGGER.info("Installed {} block definitions (hashed={})", palette.size(), hashed);
+			} catch (RuntimeException e) {
+				BeLink.LOGGER.warn("Could not install block definitions: {}", e.getMessage());
+			}
+		}
+
+		@Override
+		public PacketSignal handle(ItemComponentPacket packet) {
+			// The server declares its item registry here; install it so
+			// inventory/equipment/add-player packets decode afterwards.
+			try {
+				if (boundSession != null && packet.getItems() != null && !packet.getItems().isEmpty()) {
+					DefinitionRegistry<ItemDefinition> registry = SimpleDefinitionRegistry
+						.<ItemDefinition>builder()
+						.addAll(packet.getItems())
+						.build();
+					boundSession.getPeer().getCodecHelper().setItemDefinitions(registry);
+					BeLink.LOGGER.info("Installed {} item definitions from ItemComponentPacket", packet.getItems().size());
+				}
+			} catch (RuntimeException e) {
+				BeLink.LOGGER.warn("Could not install item definitions: {}", e.getMessage());
 			}
 			return PacketSignal.HANDLED;
 		}

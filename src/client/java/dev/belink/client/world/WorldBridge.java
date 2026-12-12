@@ -20,7 +20,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.Packet;
@@ -39,7 +38,6 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
-import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.flag.FeatureFlags;
@@ -72,6 +70,8 @@ import java.util.UUID;
  */
 public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private volatile BlockPalette palette = new BlockPalette(java.util.List.of());
+	/** True when the server sends FNV-1a block hashes instead of palette indices. */
+	private volatile boolean hashedIds;
 	private volatile ClientLevel ownedLevel;
 	private volatile LocalPlayer player;
 	private volatile ClientPacketListener listener;
@@ -104,6 +104,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		Vector2f rot = packet.getRotation();
 		long runtimeId = packet.getRuntimeEntityId();
 		boolean hashed = packet.isBlockNetworkIdsHashed();
+		this.hashedIds = hashed;
 		Minecraft mc = Minecraft.getInstance();
 		mc.execute(() -> createWorld(newPalette, dimensionId, gameType,
 			pos.getX(), pos.getY(), pos.getZ(), rot.getX(), rot.getY(), runtimeId, hashed));
@@ -147,7 +148,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			return;
 		}
 		if (hashedIds) {
-			BeLink.LOGGER.warn("Server uses hashed block network ids; chunk block mapping may be wrong (palette order assumed)");
+			BeLink.LOGGER.info("Server uses hashed block network ids; resolving blocks via FNV-1a hash palette");
 		}
 		teardownLevelOnly();
 
@@ -156,14 +157,11 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			case 2 -> Level.END;
 			default -> Level.OVERWORLD;
 		};
-		ResourceKey<DimensionType> dimensionTypeKey = switch (dimensionId) {
-			case 1 -> BuiltinDimensionTypes.NETHER;
-			case 2 -> BuiltinDimensionTypes.END;
-			default -> BuiltinDimensionTypes.OVERWORLD;
-		};
+		// The client-side registry access has no minecraft:dimension_type
+		// registry (those are server-synced datapack registries), so supply
+		// the vanilla dimension types directly.
+		Holder<DimensionType> dimensionType = vanillaDimensionType(dimensionId);
 		var registries = net.minecraft.client.multiplayer.ClientRegistryLayer.createRegistryAccess().compositeAccess();
-		Holder<DimensionType> dimensionType = registries.lookupOrThrow(Registries.DIMENSION_TYPE)
-			.getOrThrow(dimensionTypeKey);
 
 		DiscardConnection connection = new DiscardConnection();
 		var cookie = new CommonListenerCookie(
@@ -214,6 +212,36 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			dimensionKey.identifier(), palette.size());
 	}
 
+	private static Holder<DimensionType> vanillaDimensionType(int dimensionId) {
+		Holder<net.minecraft.world.level.block.Block> fire =
+			BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.FIRE);
+		net.minecraft.core.HolderSet<net.minecraft.world.level.block.Block> infiniburn =
+			net.minecraft.core.HolderSet.direct(fire);
+		return switch (dimensionId) {
+			case 1 -> Holder.direct(new DimensionType(
+				true, false, true, false, 8.0, 0, 256, 256, infiniburn, 0.0f,
+				new DimensionType.MonsterSettings(
+					net.minecraft.util.valueproviders.UniformInt.of(7, 7), 0),
+				DimensionType.Skybox.NONE, net.minecraft.world.level.CardinalLighting.Type.NETHER,
+				net.minecraft.world.attribute.EnvironmentAttributeMap.EMPTY,
+				net.minecraft.core.HolderSet.empty(), java.util.Optional.empty()));
+			case 2 -> Holder.direct(new DimensionType(
+				true, false, false, true, 1.0, 0, 256, 256, infiniburn, 0.0f,
+				new DimensionType.MonsterSettings(
+					net.minecraft.util.valueproviders.UniformInt.of(0, 7), 0),
+				DimensionType.Skybox.END, net.minecraft.world.level.CardinalLighting.Type.DEFAULT,
+				net.minecraft.world.attribute.EnvironmentAttributeMap.EMPTY,
+				net.minecraft.core.HolderSet.empty(), java.util.Optional.empty()));
+			default -> Holder.direct(new DimensionType(
+				false, true, false, false, 1.0, -64, 384, 384, infiniburn, 0.0f,
+				new DimensionType.MonsterSettings(
+					net.minecraft.util.valueproviders.UniformInt.of(0, 7), 0),
+				DimensionType.Skybox.OVERWORLD, net.minecraft.world.level.CardinalLighting.Type.DEFAULT,
+				net.minecraft.world.attribute.EnvironmentAttributeMap.EMPTY,
+				net.minecraft.core.HolderSet.empty(), java.util.Optional.empty()));
+		};
+	}
+
 	private void installChunk(ClientLevel level, LevelChunk tempChunk, int x, int z) {
 		if (ownedLevel != level) {
 			return;
@@ -247,6 +275,10 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 
 	// --- Chunk building (Netty thread, chunk not yet published) -------------------
 
+	private BedrockBlockState resolve(BlockPalette pal, int runtimeId) {
+		return hashedIds ? pal.getByHash(runtimeId) : pal.get(runtimeId);
+	}
+
 	private LevelChunk buildChunk(ClientLevel level, SubChunkDecoder.DecodedChunk decoded) {
 		LevelChunk chunk = new LevelChunk(level, new ChunkPos(decoded.chunkX(), decoded.chunkZ()));
 		BlockPalette pal = palette;
@@ -260,10 +292,10 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 				int localY = cell & 0xF;
 				BlockPos pos = new BlockPos(baseX + localX, sectionBaseY + localY, baseZ + localZ);
 				int runtimeId = sub.layers().get(0)[cell];
-				BedrockBlockState bedrock = pal.get(runtimeId);
+				BedrockBlockState bedrock = resolve(pal, runtimeId);
 				if (sub.layers().size() > 1 && BlockTranslator.isAir(bedrock)) {
 					// Waterlogged/fluid layer only: surface the fluid block.
-					BedrockBlockState fluid = pal.get(sub.layers().get(1)[cell]);
+					BedrockBlockState fluid = resolve(pal, sub.layers().get(1)[cell]);
 					String fluidJava = fluid.name().toLowerCase(java.util.Locale.ROOT);
 					if (fluidJava.contains("lava") || fluidJava.contains("water")) {
 						chunk.setBlockState(pos, BlockTranslator.translate(fluid), 0);
