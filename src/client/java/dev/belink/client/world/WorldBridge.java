@@ -46,6 +46,11 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeGenerationSettings;
 import net.minecraft.world.level.biome.BiomeSpecialEffects;
 import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.damagesource.DamageEffects;
+import net.minecraft.world.damagesource.DamageScaling;
+import net.minecraft.world.damagesource.DamageType;
+import net.minecraft.world.damagesource.DamageTypes;
+import net.minecraft.world.damagesource.DeathMessageType;
 import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.lighting.LevelLightEngine;
@@ -319,16 +324,38 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			dimTypes.register(BuiltinDimensionTypes.NETHER, vanillaDimensionTypeInstance(1), RegistrationInfo.BUILT_IN);
 			dimTypes.register(BuiltinDimensionTypes.END, vanillaDimensionTypeInstance(2), RegistrationInfo.BUILT_IN);
 
+			// Level.<init> also builds DamageSources from this access, which
+			// resolves every vanilla damage type holder.
+			MappedRegistry<DamageType> damageTypes =
+				new MappedRegistry<>(Registries.DAMAGE_TYPE, com.mojang.serialization.Lifecycle.stable());
+			for (var field : DamageTypes.class.getFields()) {
+				if (!ResourceKey.class.isAssignableFrom(field.getType())) {
+					continue;
+				}
+				try {
+					@SuppressWarnings("unchecked")
+					ResourceKey<DamageType> key = (ResourceKey<DamageType>) field.get(null);
+					damageTypes.register(key, new DamageType(
+						key.identifier().getPath(), DamageScaling.NEVER, 0.0f,
+						DamageEffects.HURT, DeathMessageType.DEFAULT), RegistrationInfo.BUILT_IN);
+				} catch (ReflectiveOperationException e) {
+					throw new IllegalStateException("Could not register fallback damage type from " + field.getName(), e);
+				}
+			}
+
+			java.util.Map<ResourceKey<? extends Registry<?>>, Registry<?>> fallbacks = java.util.Map.of(
+				Registries.BIOME, biomes,
+				Registries.DIMENSION_TYPE, dimTypes,
+				Registries.DAMAGE_TYPE, damageTypes);
+
 			RegistryAccess.Frozen frozen = new RegistryAccess.Frozen() {
 				@Override
 				@SuppressWarnings("unchecked")
 				public <E> java.util.Optional<Registry<E>> lookup(
 					ResourceKey<? extends Registry<? extends E>> key) {
-					if (key.equals(Registries.BIOME)) {
-						return java.util.Optional.of((Registry<E>) biomes);
-					}
-					if (key.equals(Registries.DIMENSION_TYPE)) {
-						return java.util.Optional.of((Registry<E>) dimTypes);
+					Registry<?> fallback = fallbacks.get(key);
+					if (fallback != null) {
+						return java.util.Optional.of((Registry<E>) fallback);
 					}
 					return base.lookup(key);
 				}
