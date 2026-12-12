@@ -58,12 +58,17 @@ import net.minecraft.world.flag.FeatureFlags;
 import io.netty.channel.ChannelFutureListener;
 import org.cloudburstmc.math.vector.Vector2f;
 import org.cloudburstmc.math.vector.Vector3f;
+import org.cloudburstmc.math.vector.Vector3i;
 import org.cloudburstmc.protocol.bedrock.data.ClientPlayMode;
 import org.cloudburstmc.protocol.bedrock.data.InputInteractionModel;
 import org.cloudburstmc.protocol.bedrock.data.InputMode;
+import org.cloudburstmc.protocol.bedrock.data.SubChunkData;
+import org.cloudburstmc.protocol.bedrock.data.SubChunkRequestResult;
 import org.cloudburstmc.protocol.bedrock.packet.LevelChunkPacket;
 import org.cloudburstmc.protocol.bedrock.packet.PlayerAuthInputPacket;
 import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket;
+import org.cloudburstmc.protocol.bedrock.packet.SubChunkPacket;
+import org.cloudburstmc.protocol.bedrock.packet.SubChunkRequestPacket;
 import org.jspecify.annotations.Nullable;
 
 import java.util.Arrays;
@@ -96,6 +101,52 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 
 	private record PendingChunk(int x, int z, int dimension, int subChunksLength, byte[] data) {
 	}
+
+	/** Subchunk assembly state for one skeleton (request-mode) chunk column. */
+	private record ChunkKey(int dimension, int x, int z) {
+	}
+
+	private static final class PartialChunk {
+		private final int expected;
+		private final Map<Integer, SubChunkDecoder.DecodedSubChunk> sections = new HashMap<>();
+		private final long createdMillis = System.currentTimeMillis();
+		private int terminal;
+
+		PartialChunk(int expected) {
+			this.expected = expected;
+		}
+
+		/** Records one terminal response (data section, all-air, or error); returns true when complete. */
+		synchronized boolean add(int sectionY, SubChunkDecoder.@Nullable DecodedSubChunk section) {
+			if (section != null) {
+				sections.put(sectionY, section);
+			}
+			terminal++;
+			return terminal >= expected;
+		}
+
+		synchronized SubChunkDecoder.DecodedChunk snapshot(int x, int z, int dimension) {
+			java.util.List<SubChunkDecoder.DecodedSubChunk> list = new java.util.ArrayList<>(sections.values());
+			list.sort(java.util.Comparator.comparingInt(SubChunkDecoder.DecodedSubChunk::sectionY));
+			return new SubChunkDecoder.DecodedChunk(x, z, dimension, java.util.List.copyOf(list));
+		}
+
+		synchronized int sectionCount() {
+			return sections.size();
+		}
+	}
+
+	// Skeleton chunks (LevelChunkPacket in subchunk-request mode) carry no
+	// block data: sections arrive one by one in SubChunkPackets after we
+	// send SubChunkRequestPackets. Sections accumulate here (Netty threads)
+	// and the assembled chunk is installed once complete.
+	private final java.util.Map<ChunkKey, PartialChunk> partialChunks = new java.util.concurrent.ConcurrentHashMap<>();
+	private final java.util.Set<ChunkKey> requestedShells = java.util.concurrent.ConcurrentHashMap.newKeySet();
+	private final java.util.Map<ChunkKey, SubChunkDecoder.DecodedChunk> completedBeforeWorld =
+		new java.util.concurrent.ConcurrentHashMap<>();
+	private final java.util.concurrent.atomic.AtomicInteger shellRequestLogs = new java.util.concurrent.atomic.AtomicInteger();
+	private final java.util.concurrent.atomic.AtomicInteger shellCompleteLogs = new java.util.concurrent.atomic.AtomicInteger();
+	private final java.util.concurrent.atomic.AtomicInteger subChunkPacketLogs = new java.util.concurrent.atomic.AtomicInteger();
 
 	// Chunk diagnostics (also used to spot spawn-area problems in user logs).
 	private volatile int spawnChunkX = Integer.MIN_VALUE;
@@ -143,6 +194,13 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 
 	@Override
 	public void onLevelChunk(LevelChunkPacket packet) {
+		if (packet.isRequestSubChunks()) {
+			// Skeleton chunk: payload is biomes only; the block sections
+			// must be requested explicitly (see handleShellChunk).
+			handleShellChunk(packet.getChunkX(), packet.getChunkZ(), packet.getDimension(),
+				packet.getSubChunkLimit());
+			return;
+		}
 		ClientLevel level = ownedLevel;
 		if (level == null) {
 			// StartGame and the first chunk blast race the render thread
@@ -163,22 +221,180 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 
 	private void processLevelChunk(ClientLevel level, int x, int z,
 		java.util.function.Supplier<SubChunkDecoder.DecodedChunk> supplier) {
-		LevelChunk tempChunk;
+		SubChunkDecoder.DecodedChunk decoded;
 		try {
-			SubChunkDecoder.DecodedChunk decoded = supplier.get();
-			if (loggedFirstDecoded.compareAndSet(false, true) && !decoded.subChunks().isEmpty()) {
-				var subs = decoded.subChunks();
-				BeLink.LOGGER.info("First chunk {} {}: {} subchunks sectionY {}..{} layers[0]={}",
-					x, z, subs.size(), subs.get(0).sectionY(), subs.get(subs.size() - 1).sectionY(),
-					subs.get(0).layers().size());
-			}
-			tempChunk = buildChunk(level, decoded);
+			decoded = supplier.get();
 		} catch (RuntimeException e) {
 			BeLink.LOGGER.warn("Could not decode Bedrock chunk {} {}: {}", x, z, e.getMessage());
 			return;
 		}
+		installDecoded(level, decoded);
+	}
+
+	/** Builds a temp chunk off-thread and installs it on the render thread. */
+	private void installDecoded(ClientLevel level, SubChunkDecoder.DecodedChunk decoded) {
+		int x = decoded.chunkX();
+		int z = decoded.chunkZ();
+		if (loggedFirstDecoded.compareAndSet(false, true) && !decoded.subChunks().isEmpty()) {
+			var subs = decoded.subChunks();
+			BeLink.LOGGER.info("First chunk {} {}: {} subchunks sectionY {}..{} layers[0]={}",
+				x, z, subs.size(), subs.get(0).sectionY(), subs.get(subs.size() - 1).sectionY(),
+				subs.get(0).layers().size());
+		}
+		LevelChunk tempChunk;
+		try {
+			tempChunk = buildChunk(level, decoded);
+		} catch (RuntimeException e) {
+			BeLink.LOGGER.warn("Could not build Bedrock chunk {} {}: {}", x, z, e.getMessage());
+			return;
+		}
 		Minecraft mc = Minecraft.getInstance();
+		if (mc == null) {
+			return;
+		}
 		mc.execute(() -> installChunk(level, tempChunk, x, z));
+	}
+
+	// --- Subchunk-request mode (skeleton LevelChunks) ---------------------------
+
+	private static int sectionCountFor(int dimension) {
+		return dimension == 0 ? 24 : 16;
+	}
+
+	/**
+	 * Registers a skeleton chunk and asks the server for every section of
+	 * the column. The server answers with SubChunkPackets; sections are
+	 * accumulated in {@link #partialChunks} until the column is complete.
+	 * Requests go out immediately, even before the Java level exists —
+	 * decoded sections are level-independent.
+	 */
+	private void handleShellChunk(int chunkX, int chunkZ, int dimension, int subChunkLimit) {
+		ChunkKey key = new ChunkKey(dimension, chunkX, chunkZ);
+		if (requestedShells.contains(key)) {
+			return;
+		}
+		if (partialChunks.size() > 4096) {
+			BeLink.LOGGER.warn("Too many pending skeleton chunks; ignoring chunk {} {}", chunkX, chunkZ);
+			return;
+		}
+		int sectionCount = sectionCountFor(dimension);
+		partialChunks.putIfAbsent(key, new PartialChunk(sectionCount));
+		if (!requestedShells.add(key)) {
+			return;
+		}
+		BedrockConnectionManager mgr = manager;
+		if (mgr == null) {
+			return;
+		}
+		int minSectionY = SubChunkDecoder.minSectionY(dimension);
+		java.util.List<Vector3i> offsets = new java.util.ArrayList<>(sectionCount);
+		for (int i = 0; i < sectionCount; i++) {
+			offsets.add(Vector3i.from(0, i, 0));
+		}
+		SubChunkRequestPacket request = new SubChunkRequestPacket();
+		request.setDimension(dimension);
+		request.setSubChunkPosition(Vector3i.from(chunkX, minSectionY, chunkZ));
+		request.setPositionOffsets(offsets);
+		mgr.sendPacket(request);
+		if (shellRequestLogs.incrementAndGet() <= 3
+			|| (chunkX == spawnChunkX && chunkZ == spawnChunkZ)) {
+			BeLink.LOGGER.info("Requested {} subchunks for skeleton chunk {} {} (limit={}, dim={})",
+				sectionCount, chunkX, chunkZ, subChunkLimit, dimension);
+		}
+	}
+
+	@Override
+	public void onSubChunkPacket(SubChunkPacket packet) {
+		Vector3i center = packet.getCenterPosition();
+		if (center == null || packet.getSubChunks() == null) {
+			return;
+		}
+		int dimension = packet.getDimension();
+		if (subChunkPacketLogs.incrementAndGet() <= 3) {
+			BeLink.LOGGER.info("Handling SubChunkPacket: center={} entries={} dim={} cacheEnabled={}",
+				center, packet.getSubChunks().size(), dimension, packet.isCacheEnabled());
+		}
+		java.util.List<ChunkKey> completed = new java.util.ArrayList<>();
+		for (SubChunkData entry : packet.getSubChunks()) {
+			Vector3i offset = entry.getPosition();
+			if (offset == null) {
+				continue;
+			}
+			int chunkX = center.getX() + offset.getX();
+			int chunkZ = center.getZ() + offset.getZ();
+			int sectionY = center.getY() + offset.getY();
+			ChunkKey key = new ChunkKey(dimension, chunkX, chunkZ);
+			PartialChunk partial = partialChunks.get(key);
+			if (partial == null) {
+				continue;
+			}
+			SubChunkDecoder.DecodedSubChunk decoded = null;
+			SubChunkRequestResult result = entry.getResult();
+			if (result == SubChunkRequestResult.SUCCESS) {
+				io.netty.buffer.ByteBuf data = entry.getData();
+				if (data != null && data.isReadable()) {
+					try {
+						decoded = SubChunkDecoder.decodeSingle(data, dimension, sectionY);
+					} catch (RuntimeException e) {
+						if (shellCompleteLogs.get() < 5) {
+							BeLink.LOGGER.warn("Could not decode subchunk {} {} {}: {}",
+								chunkX, sectionY, chunkZ, e.getMessage());
+						}
+					}
+				} else if (shellCompleteLogs.get() < 5) {
+					BeLink.LOGGER.warn("SUCCESS subchunk without data for chunk {} {} section {}",
+						chunkX, chunkZ, sectionY);
+				}
+			} else if (result != SubChunkRequestResult.SUCCESS_ALL_AIR && shellCompleteLogs.get() < 5) {
+				BeLink.LOGGER.warn("Subchunk {} {} {} result={}", chunkX, sectionY, chunkZ, result);
+			}
+			if (partial.add(sectionY, decoded)) {
+				completed.add(key);
+			}
+		}
+		for (ChunkKey key : completed) {
+			PartialChunk partial = partialChunks.remove(key);
+			requestedShells.remove(key);
+			if (partial == null) {
+				continue;
+			}
+			SubChunkDecoder.DecodedChunk decoded = partial.snapshot(key.x(), key.z(), key.dimension());
+			if (shellCompleteLogs.incrementAndGet() <= 3
+				|| (key.x() == spawnChunkX && key.z() == spawnChunkZ)) {
+				BeLink.LOGGER.info("Assembled skeleton chunk {} {}: {} data sections (dim={})",
+					key.x(), key.z(), partial.sectionCount(), key.dimension());
+			}
+			finishDecoded(key, decoded);
+		}
+	}
+
+	private void finishDecoded(ChunkKey key, SubChunkDecoder.DecodedChunk decoded) {
+		ClientLevel level = ownedLevel;
+		if (level == null) {
+			completedBeforeWorld.put(key, decoded);
+			return;
+		}
+		installDecoded(level, decoded);
+	}
+
+	/** Installs skeleton chunks whose sections never fully arrived (e.g. truncated by the server). */
+	private void flushStalePartials() {
+		long now = System.currentTimeMillis();
+		for (java.util.Map.Entry<ChunkKey, PartialChunk> entry : partialChunks.entrySet()) {
+			if (now - entry.getValue().createdMillis <= 2500) {
+				continue;
+			}
+			if (!partialChunks.remove(entry.getKey(), entry.getValue())) {
+				continue;
+			}
+			requestedShells.remove(entry.getKey());
+			ChunkKey key = entry.getKey();
+			if (shellCompleteLogs.incrementAndGet() <= 5) {
+				BeLink.LOGGER.info("Flushing incomplete skeleton chunk {} {} after timeout ({} data sections)",
+					key.x(), key.z(), entry.getValue().sectionCount());
+			}
+			finishDecoded(key, entry.getValue().snapshot(key.x(), key.z(), key.dimension()));
+		}
 	}
 
 	@Override
@@ -228,6 +444,10 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		// the vanilla dimension types directly.
 		Holder<DimensionType> dimensionType = vanillaDimensionType(dimensionId);
 		var registries = bridgeRegistryAccess();
+		// Vanilla binds item data components during registry sync on login;
+		// without this, ItemStack creation (e.g. opening the inventory)
+		// crashes with "Components not bound yet".
+		bindDataComponents(registries);
 
 		DiscardConnection connection = new DiscardConnection();
 		var cookie = new CommonListenerCookie(
@@ -296,6 +516,20 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		}
 		if (replayed > 0) {
 			BeLink.LOGGER.info("Replayed {} chunks received before world creation", replayed);
+		}
+
+		// Install skeleton chunks that finished assembling before the
+		// level existed; incomplete ones stay in partialChunks.
+		int completed = 0;
+		for (java.util.Map.Entry<ChunkKey, SubChunkDecoder.DecodedChunk> entry
+			: completedBeforeWorld.entrySet()) {
+			if (completedBeforeWorld.remove(entry.getKey(), entry.getValue())) {
+				installDecoded(newLevel, entry.getValue());
+				completed++;
+			}
+		}
+		if (completed > 0) {
+			BeLink.LOGGER.info("Installed {} skeleton chunks assembled before world creation", completed);
 		}
 
 		// Leave the BeLink menu and show the world as chunks stream in.
@@ -446,6 +680,36 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		}
 	}
 
+	private static volatile boolean dataComponentsBound;
+
+	/**
+	 * Binds vanilla data components (item defaults etc.) onto the builtin
+	 * registry holders, mirroring {@code RegistryDataCollector} on a real
+	 * Java login. Idempotent; safe to re-run.
+	 */
+	private static void bindDataComponents(RegistryAccess.Frozen registries) {
+		if (dataComponentsBound) {
+			return;
+		}
+		try {
+			// Mirror vanilla's multiplayer login: apply components for
+			// server-synced registries, plus items (whose holders are what
+			// ItemStack dereferences).
+			java.util.concurrent.atomic.AtomicInteger applied = new java.util.concurrent.atomic.AtomicInteger();
+			BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(registries).forEach(pending -> {
+				if (pending.key().equals(Registries.ITEM)
+					|| net.minecraft.core.RegistrySynchronization.isNetworkable(pending.key())) {
+					pending.apply();
+					applied.incrementAndGet();
+				}
+			});
+			dataComponentsBound = true;
+			BeLink.LOGGER.info("Bound vanilla data components for Bedrock world ({} registries)", applied.get());
+		} catch (RuntimeException e) {
+			BeLink.LOGGER.warn("Could not bind data components (inventory may fail): {}", e.getMessage());
+		}
+	}
+
 	/**
 	 * The fake listener never receives a brand packet, leaving serverBrand
 	 * null — which the F3 debug overlay dereferences (DebugEntryTps).
@@ -576,6 +840,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		if (p == null || level == null || client.level != level) {
 			return;
 		}
+		flushStalePartials();
 		PlayerAuthInputPacket packet = new PlayerAuthInputPacket();
 		packet.setPosition(Vector3f.from((float) p.getX(), (float) p.getY(), (float) p.getZ()));
 		packet.setRotation(Vector3f.from(p.getXRot(), p.getYRot(), 0.0f));
@@ -630,7 +895,9 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	// --- Teardown -------------------------------------------------------------------
 
 	private void teardownLevelOnly() {
-		pendingChunks.clear();
+		// NOTE: pending/partial/completed chunk state is deliberately kept:
+		// createWorld0 calls this before replaying chunks that arrived
+		// before the level existed. Full cleanup happens in teardown().
 		ClientLevel old = ownedLevel;
 		ownedLevel = null;
 		player = null;
@@ -642,6 +909,10 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	}
 
 	private void teardown() {
+		pendingChunks.clear();
+		partialChunks.clear();
+		requestedShells.clear();
+		completedBeforeWorld.clear();
 		if (ownedLevel == null) {
 			return;
 		}

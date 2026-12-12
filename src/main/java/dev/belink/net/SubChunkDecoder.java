@@ -9,9 +9,9 @@ import org.cloudburstmc.protocol.common.util.VarInts;
  * into per-cell block runtime ids.
  *
  * <p>Format (network, protocol 2259): for each subchunk in
- * {@code subChunksLength} (bottom-up): version byte (8/9), [9 adds layer
- * count byte + signed section-Y byte], then per layer a paletted storage:
- * header {@code (bits<<1)|runtime}, bit-packed LE32 index words
+ * {@code subChunksLength} (bottom-up): version byte (8/9), layer count
+ * byte, [9 adds a signed section-Y byte], then per layer a paletted
+ * storage: header {@code (bits<<1)|runtime}, bit-packed LE32 index words
  * (XZY order, Y fastest), varint palette size, varint runtime ids.
  * Biome storages and block-entity NBT follow the block subchunks and are
  * not needed here. A header of {@code 0xFF} inherits the previous storage.</p>
@@ -46,39 +46,60 @@ public final class SubChunkDecoder {
 	/** Decodes from a raw payload buffer (e.g. a buffered copy replayed after world creation). */
 	public static DecodedChunk decode(ByteBuf data, int chunkX, int chunkZ, int dimension, int count) {
 		java.util.List<DecodedSubChunk> subChunks = new java.util.ArrayList<>(Math.max(0, count));
-		int[] previousLayer = null;
+		int[][] previousLayer = new int[1][];
 		for (int i = 0; i < count; i++) {
-			int version = data.readUnsignedByte();
-			int layerCount;
-			int sectionY;
-			if (version == 9) {
-				layerCount = data.readUnsignedByte();
-				sectionY = data.readByte();
-			} else if (version == 8) {
-				layerCount = 1;
-				sectionY = minSectionY(dimension) + i;
-			} else {
-				throw new IllegalArgumentException("Unsupported subchunk version " + version + " (chunk "
-					+ chunkX + "," + chunkZ + ")");
-			}
-			java.util.List<int[]> layers = new java.util.ArrayList<>(layerCount);
-			for (int layer = 0; layer < layerCount; layer++) {
-				int header = data.readUnsignedByte();
-				if (header == 0xFF) {
-					if (previousLayer == null) {
-						throw new IllegalArgumentException("Inherited palette storage without a previous storage");
-					}
-					layers.add(previousLayer);
-					continue;
-				}
-				int[] cells = readPalettedStorage(data, header);
-				layers.add(cells);
-				previousLayer = cells;
-			}
-			subChunks.add(new DecodedSubChunk(sectionY, java.util.List.copyOf(layers)));
+			subChunks.add(readSubChunk(data, dimension, minSectionY(dimension) + i, previousLayer));
 		}
 		return new DecodedChunk(chunkX, chunkZ, dimension,
 			java.util.List.copyOf(subChunks));
+	}
+
+	/**
+	 * Decodes the single section carried by a {@code SubChunkPacket}
+	 * entry (subchunk-request mode). The section Y is taken from the
+	 * caller ({@code center + offset} of the response), which the v9
+	 * payload byte merely echoes; trailing block-entity NBT is ignored.
+	 */
+	public static DecodedSubChunk decodeSingle(ByteBuf data, int dimension, int sectionY) {
+		DecodedSubChunk decoded = readSubChunk(data, dimension, sectionY, new int[1][]);
+		return new DecodedSubChunk(sectionY, decoded.layers());
+	}
+
+	private static DecodedSubChunk readSubChunk(ByteBuf data, int dimension, int fallbackSectionY,
+		int[][] previousLayer) {
+		int version = data.readUnsignedByte();
+		int layerCount;
+		int sectionY;
+		if (version == 9) {
+			layerCount = data.readUnsignedByte();
+			sectionY = data.readByte();
+		} else if (version == 8) {
+			layerCount = data.readUnsignedByte();
+			sectionY = fallbackSectionY;
+		} else if (version == 1) {
+			layerCount = 1;
+			sectionY = fallbackSectionY;
+		} else {
+			throw new IllegalArgumentException("Unsupported subchunk version " + version);
+		}
+		if (layerCount <= 0 || layerCount > 16) {
+			throw new IllegalArgumentException("Implausible subchunk layer count " + layerCount);
+		}
+		java.util.List<int[]> layers = new java.util.ArrayList<>(layerCount);
+		for (int layer = 0; layer < layerCount; layer++) {
+			int header = data.readUnsignedByte();
+			if (header == 0xFF) {
+				if (previousLayer[0] == null) {
+					throw new IllegalArgumentException("Inherited palette storage without a previous storage");
+				}
+				layers.add(previousLayer[0]);
+				continue;
+			}
+			int[] cells = readPalettedStorage(data, header);
+			layers.add(cells);
+			previousLayer[0] = cells;
+		}
+		return new DecodedSubChunk(sectionY, java.util.List.copyOf(layers));
 	}
 
 	/** Cell index within a subchunk: x*256 + z*16 + y (XZY order, Y fastest). */

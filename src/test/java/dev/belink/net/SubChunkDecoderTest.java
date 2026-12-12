@@ -47,7 +47,8 @@ class SubChunkDecoderTest {
 	@Test
 	void decodesUniformStorageAndVersion8() {
 		ByteBuf data = Unpooled.buffer();
-		data.writeByte(8);        // version 8: no layer count / Y byte
+		data.writeByte(8);        // version 8: layer count byte, no Y byte
+		data.writeByte(1);        // one layer
 		data.writeByte(0x01);     // header: bits=0, runtime (uniform)
 		VarInts.writeInt(data, 7); // single runtime id
 
@@ -62,5 +63,19 @@ class SubChunkDecoderTest {
 		var sub = chunk.subChunks().get(0);
 		assertEquals(-4, sub.sectionY()); // overworld min section
 		assertEquals(7, sub.runtimeId(0, 15, 15, 15));
+	}
+
+	@Test
+	void decodesSingleSubChunkPacketSection() {
+		ByteBuf data = Unpooled.buffer();
+		data.writeByte(9);        // version
+		data.writeByte(1);        // one layer
+		data.writeByte(3);        // section Y (echoed; caller position wins)
+		data.writeByte(0x01);     // header: bits=0, runtime (uniform)
+		VarInts.writeInt(data, 11);
+
+		var sub = SubChunkDecoder.decodeSingle(data, 0, 3);
+		assertEquals(3, sub.sectionY());
+		assertEquals(11, sub.runtimeId(0, 2, 3, 4));
 	}
 }

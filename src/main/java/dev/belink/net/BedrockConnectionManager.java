@@ -69,6 +69,9 @@ public final class BedrockConnectionManager {
 		default void onLevelChunk(LevelChunkPacket packet) {
 		}
 
+		default void onSubChunkPacket(org.cloudburstmc.protocol.bedrock.packet.SubChunkPacket packet) {
+		}
+
 		default void onDisconnect(String reason) {
 		}
 	}
@@ -551,7 +554,9 @@ public final class BedrockConnectionManager {
 		public PacketSignal handle(LevelChunkPacket packet) {
 			long n = levelChunksReceived.incrementAndGet();
 			if (n <= 3 || n % 50 == 0) {
-				BeLink.LOGGER.info("LevelChunkPacket received ({}, {}) #{}", packet.getChunkX(), packet.getChunkZ(), n);
+				BeLink.LOGGER.info("LevelChunkPacket received ({}, {}) #{} requestSubChunks={} subChunkLimit={} subChunksLength={} dim={}",
+					packet.getChunkX(), packet.getChunkZ(), n, packet.isRequestSubChunks(),
+					packet.getSubChunkLimit(), packet.getSubChunksLength(), packet.getDimension());
 			}
 			Listener l = listener;
 			if (l != null) {
@@ -559,6 +564,27 @@ public final class BedrockConnectionManager {
 					l.onLevelChunk(packet);
 				} catch (RuntimeException e) {
 					BeLink.LOGGER.warn("LevelChunk listener failed: {}", e.getMessage());
+				}
+			}
+			return PacketSignal.HANDLED;
+		}
+
+		private final java.util.concurrent.atomic.AtomicLong subChunkPacketsReceived = new java.util.concurrent.atomic.AtomicLong();
+
+		@Override
+		public PacketSignal handle(org.cloudburstmc.protocol.bedrock.packet.SubChunkPacket packet) {
+			long n = subChunkPacketsReceived.incrementAndGet();
+			if (n <= 3 || n % 50 == 0) {
+				BeLink.LOGGER.info("SubChunkPacket received #{} center={} entries={} dim={} cache={}",
+					n, packet.getCenterPosition(), packet.getSubChunks() == null ? -1 : packet.getSubChunks().size(),
+					packet.getDimension(), packet.isCacheEnabled());
+			}
+			Listener l = listener;
+			if (l != null) {
+				try {
+					l.onSubChunkPacket(packet);
+				} catch (RuntimeException e) {
+					BeLink.LOGGER.warn("SubChunk listener failed: {}", e.getMessage());
 				}
 			}
 			return PacketSignal.HANDLED;
