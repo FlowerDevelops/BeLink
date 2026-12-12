@@ -10,6 +10,7 @@ import dev.belink.auth.model.CachedTokens;
 import dev.belink.config.AccountStore;
 import dev.belink.config.BeLinkConfig;
 import dev.belink.config.ConfigStore;
+import dev.belink.client.world.CommandsBridge;
 import dev.belink.client.world.DroppedItemBridge;
 import dev.belink.client.world.EntityBridge;
 import dev.belink.client.world.PlayerStateBridge;
@@ -53,6 +54,7 @@ public final class BeLinkClient implements ClientModInitializer {
 		new WorldBridge().register(connectionManager);
 		new EntityBridge().register(connectionManager);
 		new DroppedItemBridge().register(connectionManager);
+		new CommandsBridge().register(connectionManager);
 		connectionManager.addListener(new PlayerStateBridge(connectionManager));
 		BeLink.LOGGER.info("BeLink initialized ({} account(s) saved, CloudburstMC protocol available: {}, latest codec protocol {}).",
 			accountStore.getAccounts().size(),

@@ -54,6 +54,7 @@ import org.cloudburstmc.protocol.bedrock.packet.SetEntityDataPacket;
 import org.cloudburstmc.protocol.bedrock.packet.RemoveEntityPacket;
 import org.cloudburstmc.protocol.bedrock.packet.AnimatePacket;
 import org.cloudburstmc.protocol.bedrock.packet.EntityEventPacket;
+import org.cloudburstmc.protocol.bedrock.packet.AvailableCommandsPacket;
 import org.cloudburstmc.protocol.bedrock.packet.UpdateBlockPacket;
 import org.cloudburstmc.protocol.bedrock.packet.UpdateAttributesPacket;
 import org.cloudburstmc.protocol.bedrock.packet.UpdateAbilitiesPacket;
@@ -151,6 +152,9 @@ public final class BedrockConnectionManager {
 		}
 
 		default void onEntityEvent(EntityEventPacket packet) {
+		}
+
+		default void onAvailableCommands(AvailableCommandsPacket packet) {
 		}
 
 		default void onUpdateBlock(UpdateBlockPacket packet) {
@@ -905,6 +909,12 @@ public final class BedrockConnectionManager {
 		@Override
 		public PacketSignal handle(EntityEventPacket packet) {
 			notifyListener(l -> l.onEntityEvent(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(AvailableCommandsPacket packet) {
+			notifyListener(l -> l.onAvailableCommands(packet));
 			return PacketSignal.HANDLED;
 		}
 

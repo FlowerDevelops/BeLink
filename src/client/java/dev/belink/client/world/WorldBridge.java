@@ -892,6 +892,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		ClientPacketListener newListener = new ClientPacketListener(mc, connection, cookie);
 		initListenerBrand(newListener);
 		initListenerLoaded(newListener);
+		CommandsBridge.installEmptySuggestions(newListener);
 		mc.gameMode = new net.minecraft.client.multiplayer.MultiPlayerGameMode(mc, newListener);
 		ClientLevel.ClientLevelData levelData = new ClientLevel.ClientLevelData(Difficulty.NORMAL, false, false);
 		ClientLevel newLevel = new ClientLevel(newListener, levelData, dimensionKey, dimensionType, 8, 8, mc.levelExtractor, 63);
