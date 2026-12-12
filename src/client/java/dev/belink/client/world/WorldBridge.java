@@ -109,6 +109,8 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private int lastPublisherChunkX = Integer.MIN_VALUE;
 	private int lastPublisherChunkZ = Integer.MIN_VALUE;
 	private int lastPublisherRadius = -1;
+	private volatile long runtimeEntityId;
+	private volatile boolean sentInitialized;
 
 	private BedrockConnectionManager manager;
 
@@ -136,6 +138,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		Vector3f pos = packet.getPlayerPosition();
 		Vector2f rot = packet.getRotation();
 		long runtimeId = packet.getRuntimeEntityId();
+		this.runtimeEntityId = runtimeId;
 		boolean hashed = packet.isBlockNetworkIdsHashed();
 		this.hashedIds = hashed;
 		Minecraft mc = Minecraft.getInstance();
@@ -218,6 +221,10 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		builtChunkLogs.set(0);
 		installedChunkLogs.set(0);
 		loggedFirstDecoded.set(false);
+		sentInitialized = false;
+		lastPublisherChunkX = Integer.MIN_VALUE;
+		lastPublisherChunkZ = Integer.MIN_VALUE;
+		lastPublisherRadius = -1;
 
 		ResourceKey<Level> dimensionKey = switch (dimensionId) {
 			case 1 -> Level.NETHER;
@@ -597,6 +604,18 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		BedrockConnectionManager mgr = manager;
 		if (mgr != null) {
 			mgr.sendPacket(packet);
+			if (!sentInitialized) {
+				// Tell the server the local player is initialized (vanilla
+				// clients send this right after StartGame). Servers gate
+				// chunk streaming on it, and publisher updates sent before
+				// initialization get the connection dropped on CubeCraft.
+				sentInitialized = true;
+				org.cloudburstmc.protocol.bedrock.packet.SetLocalPlayerAsInitializedPacket initialized =
+					new org.cloudburstmc.protocol.bedrock.packet.SetLocalPlayerAsInitializedPacket();
+				initialized.setRuntimeEntityId(runtimeEntityId);
+				mgr.sendPacket(initialized);
+				BeLink.LOGGER.info("Sent SetLocalPlayerAsInitialized (runtimeId {})", runtimeEntityId);
+			}
 			// Modern Bedrock servers stream chunks around the client's
 			// chunk-publisher position; without this update many servers
 			// never send LevelChunkPackets at all. Send only on chunk change
