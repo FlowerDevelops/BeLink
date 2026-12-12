@@ -72,6 +72,9 @@ dependencies {
 	include "org.cloudburstmc.netty:netty-transport-common:2.0.0.CR6-SNAPSHOT"
 	include "org.cloudburstmc.netty:netty-transport-nethernet:2.0.0.CR6-SNAPSHOT"
 	include "dev.opencollab:libdatachannel-java-arch-detect:0.24.6.0-SNAPSHOT"
+	// The binding classes themselves (tel.schich.libdatachannel.*); the
+	// arch-detect jar above only carries the native libraries.
+	include "dev.opencollab:libdatachannel-java:0.24.6.0-SNAPSHOT"
 	include "org.bouncycastle:bcpkix-jdk18on:1.85"
 	include "org.bouncycastle:bcprov-jdk18on:1.85"
 	include "org.bouncycastle:bcutil-jdk18on:1.85"

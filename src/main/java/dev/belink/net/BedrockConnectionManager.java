@@ -316,8 +316,8 @@ public final class BedrockConnectionManager {
 			}
 		}
 
-		String[] motd = useNetherNet ? null : rakNetPing(address);
-		if (motd != null) {
+		String[] motd = useNetherNet ? new String[0] : rakNetPing(address);
+		if (!useNetherNet && motd.length > 0) {
 			String protocol = motd.length > 2 ? motd[2] : "?";
 			String version = motd.length > 3 ? motd[3] : "?";
 			BeLink.LOGGER.info("RakNet ping {} -> edition={} motd={} protocol={} version={} players={}/{}",
@@ -334,7 +334,7 @@ public final class BedrockConnectionManager {
 				}
 			} catch (NumberFormatException ignored) {
 			}
-		} else {
+		} else if (!useNetherNet) {
 			BeLink.LOGGER.warn("No RakNet response from {} (server offline, wrong port, or UDP blocked?)", target);
 		}
 
