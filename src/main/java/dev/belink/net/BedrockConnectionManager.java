@@ -784,9 +784,11 @@ public final class BedrockConnectionManager {
 		public PacketSignal handle(LevelChunkPacket packet) {
 			long n = levelChunksReceived.incrementAndGet();
 			if (n <= 3 || n % 50 == 0) {
-				BeLink.LOGGER.info("LevelChunkPacket received ({}, {}) #{} requestSubChunks={} subChunkLimit={} subChunksLength={} dim={}",
+				BeLink.LOGGER.info("LevelChunkPacket received ({}, {}) #{} requestSubChunks={} subChunkLimit={} subChunksLength={} dim={} cachingEnabled={} blobIds={} dataBytes={}",
 					packet.getChunkX(), packet.getChunkZ(), n, packet.isRequestSubChunks(),
-					packet.getSubChunkLimit(), packet.getSubChunksLength(), packet.getDimension());
+					packet.getSubChunkLimit(), packet.getSubChunksLength(), packet.getDimension(),
+					packet.isCachingEnabled(), packet.getBlobIds() == null ? -1 : packet.getBlobIds().size(),
+					packet.getData() == null ? -1 : packet.getData().readableBytes());
 			}
 			forEachListener(l -> l.onLevelChunk(packet));
 			return PacketSignal.HANDLED;

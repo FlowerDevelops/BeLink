@@ -163,7 +163,8 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private static final class PartialChunk {
 		private final int expected;
 		private final Map<Integer, SubChunkDecoder.DecodedSubChunk> sections = new HashMap<>();
-		private final long createdMillis = System.currentTimeMillis();
+		private long createdMillis = System.currentTimeMillis();
+		private int attempts = 1;
 		private int terminal;
 
 		PartialChunk(int expected) {
@@ -416,24 +417,30 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		if (!requestedShells.add(key)) {
 			return;
 		}
+		sendSubChunkRequest(key, subChunkLimit, true);
+	}
+
+	/** Sends one SubChunkRequestPacket for every section of the column. */
+	private void sendSubChunkRequest(ChunkKey key, int subChunkLimit, boolean logRequest) {
 		BedrockConnectionManager mgr = manager;
 		if (mgr == null) {
 			return;
 		}
-		int minSectionY = SubChunkDecoder.minSectionY(dimension);
+		int sectionCount = sectionCountFor(key.dimension());
+		int minSectionY = SubChunkDecoder.minSectionY(key.dimension());
 		java.util.List<Vector3i> offsets = new java.util.ArrayList<>(sectionCount);
 		for (int i = 0; i < sectionCount; i++) {
 			offsets.add(Vector3i.from(0, i, 0));
 		}
 		SubChunkRequestPacket request = new SubChunkRequestPacket();
-		request.setDimension(dimension);
-		request.setSubChunkPosition(Vector3i.from(chunkX, minSectionY, chunkZ));
+		request.setDimension(key.dimension());
+		request.setSubChunkPosition(Vector3i.from(key.x(), minSectionY, key.z()));
 		request.setPositionOffsets(offsets);
 		mgr.sendPacket(request);
-		if (shellRequestLogs.incrementAndGet() <= 3
-			|| (chunkX == spawnChunkX && chunkZ == spawnChunkZ)) {
+		if (logRequest && (shellRequestLogs.incrementAndGet() <= 3
+			|| (key.x() == spawnChunkX && key.z() == spawnChunkZ))) {
 			BeLink.LOGGER.info("Requested {} subchunks for skeleton chunk {} {} (limit={}, dim={})",
-				sectionCount, chunkX, chunkZ, subChunkLimit, dimension);
+				sectionCount, key.x(), key.z(), subChunkLimit, key.dimension());
 		}
 	}
 
@@ -445,8 +452,13 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		}
 		int dimension = packet.getDimension();
 		if (subChunkPacketLogs.incrementAndGet() <= 3) {
-			BeLink.LOGGER.info("Handling SubChunkPacket: center={} entries={} dim={} cacheEnabled={}",
-				center, packet.getSubChunks().size(), dimension, packet.isCacheEnabled());
+			java.util.EnumMap<SubChunkRequestResult, Integer> histogram =
+				new java.util.EnumMap<>(SubChunkRequestResult.class);
+			for (SubChunkData entry : packet.getSubChunks()) {
+				histogram.merge(entry.getResult(), 1, Integer::sum);
+			}
+			BeLink.LOGGER.info("Handling SubChunkPacket: center={} entries={} dim={} cacheEnabled={} results={}",
+				center, packet.getSubChunks().size(), dimension, packet.isCacheEnabled(), histogram);
 		}
 		java.util.List<ChunkKey> completed = new java.util.ArrayList<>();
 		for (SubChunkData entry : packet.getSubChunks()) {
@@ -460,7 +472,14 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			ChunkKey key = new ChunkKey(dimension, chunkX, chunkZ);
 			PartialChunk partial = partialChunks.get(key);
 			if (partial == null) {
-				continue;
+				// Late response for a chunk already flushed as incomplete
+				// (slow/throttled servers): start a fresh assembly so the
+				// fuller column replaces the partial install when done.
+				if (!requestedShells.contains(key)) {
+					continue;
+				}
+				partial = partialChunks.computeIfAbsent(key,
+					k -> new PartialChunk(sectionCountFor(dimension)));
 			}
 			SubChunkDecoder.DecodedSubChunk decoded = null;
 			SubChunkRequestResult result = entry.getResult();
@@ -511,23 +530,47 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		installDecoded(level, decoded);
 	}
 
-	/** Installs skeleton chunks whose sections never fully arrived (e.g. truncated by the server). */
+	/**
+	 * Handles skeleton chunks whose sections never (fully) arrived.
+	 * Empty partials are re-requested up to 3 attempts (slow/throttled
+	 * servers like BDS may answer late or drop the first request);
+	 * partials with data are flushed as-is but stay in requestedShells so
+	 * late sections can still complete and replace them.
+	 */
 	private void flushStalePartials() {
 		long now = System.currentTimeMillis();
 		for (java.util.Map.Entry<ChunkKey, PartialChunk> entry : partialChunks.entrySet()) {
-			if (now - entry.getValue().createdMillis <= 2500) {
+			PartialChunk partial = entry.getValue();
+			if (now - partial.createdMillis <= 2500) {
 				continue;
 			}
-			if (!partialChunks.remove(entry.getKey(), entry.getValue())) {
-				continue;
-			}
-			requestedShells.remove(entry.getKey());
 			ChunkKey key = entry.getKey();
+			if (partial.sectionCount() == 0 && partial.attempts < 3) {
+				partial.attempts++;
+				partial.createdMillis = now;
+				if (shellCompleteLogs.incrementAndGet() <= 5) {
+					BeLink.LOGGER.info("Re-requesting subchunks for silent skeleton chunk {} {} (attempt {})",
+						key.x(), key.z(), partial.attempts);
+				}
+				sendSubChunkRequest(key, -1, false);
+				continue;
+			}
+			if (!partialChunks.remove(entry.getKey(), partial)) {
+				continue;
+			}
+			if (partial.sectionCount() == 0) {
+				requestedShells.remove(key);
+				if (shellCompleteLogs.incrementAndGet() <= 5) {
+					BeLink.LOGGER.warn("Giving up on skeleton chunk {} {} after {} attempts (no sections received)",
+						key.x(), key.z(), partial.attempts);
+				}
+				continue;
+			}
 			if (shellCompleteLogs.incrementAndGet() <= 5) {
 				BeLink.LOGGER.info("Flushing incomplete skeleton chunk {} {} after timeout ({} data sections)",
-					key.x(), key.z(), entry.getValue().sectionCount());
+					key.x(), key.z(), partial.sectionCount());
 			}
-			finishDecoded(key, entry.getValue().snapshot(key.x(), key.z(), key.dimension()));
+			finishDecoded(key, partial.snapshot(key.x(), key.z(), key.dimension()));
 		}
 	}
 
