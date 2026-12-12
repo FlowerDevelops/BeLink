@@ -113,6 +113,7 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 				player.setHealth(clamped);
 				if (clamped > 0.0F) {
 					respawnRequested = false;
+					resetDeathState(player);
 					closeDeathScreen(mc);
 				} else {
 					requestRespawnAfterApply(player, 0L);
@@ -193,6 +194,7 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 						requestRespawnAfterApply(player, runtimeEntityId);
 					} else {
 						respawnRequested = false;
+						resetDeathState(player);
 						closeDeathScreen(mc);
 					}
 				}
@@ -214,14 +216,11 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 				case "minecraft:player.experience" ->
 					player.experienceProgress = Math.max(0.0F, Math.min(finiteOr(value, player.experienceProgress), 1.0F));
 				case "minecraft:movement", "minecraft:player.movement" -> {
-					// Bedrock and Java player movement-speed bases are both
-					// 0.1 (see Player.createAttributes), so set it directly.
-					if (Float.isFinite(value)) {
-						var movementSpeed = player.getAttributes().getInstance(Attributes.MOVEMENT_SPEED);
-						if (movementSpeed != null) {
-							movementSpeed.setBaseValue(Math.max(0.0, Math.min(value, 1.0)));
-						}
-					}
+					// Intentionally ignored: Bedrock syncs this attribute with
+					// sprint already applied (0.13 while sprinting), while Java
+					// applies its own sprint multiplier on top of the 0.1 base —
+					// copying it made sprinting ~1.7x too fast. Java's default
+					// base (0.1) matches Bedrock's walk speed as-is.
 				}
 				default -> {
 					if (unknownAttributes.add(normalized)) {
@@ -563,7 +562,7 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 			// only clears the local dead state so the death handling and
 			// HUD do not stay stuck at zero in the meantime.
 			player.setHealth(player.getMaxHealth());
-			player.deathTime = 0;
+			resetDeathState(player);
 		}
 		player.resetPos();
 		respawnRequested = false;
@@ -624,6 +623,31 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 			packet.setPosition(Vector3f.from((float) player.getX(), (float) player.getY(), (float) player.getZ()));
 		}
 		current.sendPacket(packet);
+	}
+
+	/**
+	 * Clears the local dead state on heal. Vanilla replaces the whole
+	 * player entity on respawn, but we heal the same instance: {@code die()}
+	 * may have set the protected {@code dead} flag (and deathTime advanced),
+	 * and {@code isDeadOrDying()} stays true on the flag alone — which makes
+	 * Gui.setScreen(null) immediately substitute a fresh DeathScreen.
+	 */
+	private static void resetDeathState(LocalPlayer player) {
+		player.deathTime = 0;
+		Class<?> cls = player.getClass();
+		while (cls != null) {
+			try {
+				var field = cls.getDeclaredField("dead");
+				field.setAccessible(true);
+				field.setBoolean(player, false);
+				return;
+			} catch (NoSuchFieldException e) {
+				cls = cls.getSuperclass();
+			} catch (ReflectiveOperationException e) {
+				BeLink.LOGGER.warn("Could not reset dead flag: {}", e.getMessage());
+				return;
+			}
+		}
 	}
 
 	/** Closes the vanilla death screen if open (see applyRespawnReady). */
