@@ -175,6 +175,18 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 
 	private void createWorld(BlockPalette palette, int dimensionId, GameType gameType,
 		float posX, float posY, float posZ, float rotX, float rotY, long runtimeId, boolean hashedIds) {
+		try {
+			createWorld0(palette, dimensionId, gameType, posX, posY, posZ, rotX, rotY, runtimeId, hashedIds);
+		} catch (RuntimeException e) {
+			// A half-created level with no player crashes the renderer;
+			// tear down instead and stay in the menu.
+			BeLink.LOGGER.error("Failed to create Java world for Bedrock session; staying in menu", e);
+			teardownLevelOnly();
+		}
+	}
+
+	private void createWorld0(BlockPalette palette, int dimensionId, GameType gameType,
+		float posX, float posY, float posZ, float rotX, float rotY, long runtimeId, boolean hashedIds) {
 		Minecraft mc = Minecraft.getInstance();
 		if (mc == null) {
 			return;
@@ -222,6 +234,9 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		mc.setLevel(newLevel);
 
 		LocalPlayer newPlayer = mc.gameMode.createPlayer(newLevel, new StatsCounter(), new ClientRecipeBook(), new ItemActivation());
+		// Vanilla's handleLogin assigns the player before adjustPlayer /
+		// setLocalMode (both dereference Minecraft.player); mirror that.
+		mc.player = newPlayer;
 		int entityId = runtimeId > 0 && runtimeId <= Integer.MAX_VALUE ? (int) runtimeId : 1;
 		newPlayer.setId(entityId);
 		newLevel.addEntity(newPlayer);
