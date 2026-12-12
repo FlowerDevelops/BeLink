@@ -329,7 +329,7 @@ public final class BedrockConnectionManager {
 		}
 
 		String[] motd = useNetherNet ? new String[0] : rakNetPing(address);
-		if (!useNetherNet && motd.length > 0) {
+		if (!useNetherNet && motd != null && motd.length > 0) {
 			String protocol = motd.length > 2 ? motd[2] : "?";
 			String version = motd.length > 3 ? motd[3] : "?";
 			BeLink.LOGGER.info("RakNet ping {} -> edition={} motd={} protocol={} version={} players={}/{}",

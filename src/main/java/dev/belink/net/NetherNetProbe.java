@@ -22,7 +22,7 @@ import java.time.Duration;
  * NetherNet WebRTC transport and the RakNet UDP transport.</p>
  *
  * <p><strong>Blocking IO: call only from background threads.</strong> The
- * probe uses short timeouts (about 1.2s to connect, 1.8s for the whole
+ * probe uses short timeouts (about 2.5s to connect, 3.5s for the whole
  * request) and never throws: any failure — unreachable host, timeout,
  * non-200 response, or malformed body — is reported as
  * {@code Result(false, -1, "", "")}.</p>
@@ -34,7 +34,7 @@ public final class NetherNetProbe {
 	private static final Result UNSUPPORTED = new Result(false, -1, "", "");
 
 	private static final HttpClient CLIENT = HttpClient.newBuilder()
-		.connectTimeout(Duration.ofMillis(1200))
+		.connectTimeout(Duration.ofMillis(2500))
 		.followRedirects(HttpClient.Redirect.NEVER)
 		.build();
 
@@ -66,7 +66,7 @@ public final class NetherNetProbe {
 			return UNSUPPORTED;
 		}
 		HttpRequest request = HttpRequest.newBuilder(uri)
-			.timeout(Duration.ofMillis(1800))
+			.timeout(Duration.ofMillis(3500))
 			.header("Accept", "application/json")
 			.GET()
 			.build();
