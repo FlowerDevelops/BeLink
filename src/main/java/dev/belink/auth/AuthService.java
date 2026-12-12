@@ -42,20 +42,29 @@ public final class AuthService {
 	private final MicrosoftAuthClient microsoft;
 	private final XboxLiveAuthClient xbox;
 	private final BedrockAuthClient bedrock;
+	private final MultiplayerTokenClient multiplayerTokens;
 	private final Clock clock;
 
 	public AuthService(AccountStore accountStore,
 		MicrosoftAuthClient microsoft, XboxLiveAuthClient xbox, BedrockAuthClient bedrock) {
-		this(accountStore, microsoft, xbox, bedrock, Clock.systemUTC());
+		this(accountStore, microsoft, xbox, bedrock, new MultiplayerTokenClient(), Clock.systemUTC());
 	}
 
 	public AuthService(AccountStore accountStore,
-		MicrosoftAuthClient microsoft, XboxLiveAuthClient xbox, BedrockAuthClient bedrock, Clock clock) {
+		MicrosoftAuthClient microsoft, XboxLiveAuthClient xbox, BedrockAuthClient bedrock,
+		MultiplayerTokenClient multiplayerTokens) {
+		this(accountStore, microsoft, xbox, bedrock, multiplayerTokens, Clock.systemUTC());
+	}
+
+	public AuthService(AccountStore accountStore,
+		MicrosoftAuthClient microsoft, XboxLiveAuthClient xbox, BedrockAuthClient bedrock,
+		MultiplayerTokenClient multiplayerTokens, Clock clock) {
 		this.accountStore = accountStore;
 		this.cache = accountStore.activeOrNewTokens();
 		this.microsoft = microsoft;
 		this.xbox = xbox;
 		this.bedrock = bedrock;
+		this.multiplayerTokens = multiplayerTokens;
 		this.clock = clock;
 	}
 
@@ -131,7 +140,8 @@ public final class AuthService {
 		if (progress == null) {
 			progress = LoginProgress.noop();
 		}
-		if (cache.isBedrockChainValidAt(now(), EXPIRY_SKEW_SECONDS)) {
+		if (cache.isBedrockChainValidAt(now(), EXPIRY_SKEW_SECONDS)
+			&& cache.isMultiplayerTokenValidAt(now(), EXPIRY_SKEW_SECONDS)) {
 			return cache;
 		}
 
@@ -206,23 +216,57 @@ public final class AuthService {
 			save();
 		}
 
-		if (cache.isBedrockChainValidAt(now(), EXPIRY_SKEW_SECONDS)) {
+		if (!cache.isBedrockChainValidAt(now(), EXPIRY_SKEW_SECONDS)) {
+			if (cancelled != null && cancelled.getAsBoolean()) {
+				throw new AuthException("bedrock", "Sign-in cancelled.");
+			}
+			progress.onStatus("Requesting your Bedrock identity…");
+			BedrockKeyPair keyPair = cache.keyPair();
+			if (keyPair == null) {
+				keyPair = BedrockKeyPair.generate();
+				cache.setBedrockKeyPairMaterial(keyPair.privateKeyBase64(), keyPair.publicKeyBase64());
+				// A token bound to a previous public key is useless with a new one.
+				cache.setMultiplayerToken(null);
+				save();
+				BeLink.LOGGER.debug("Generated a new Bedrock identity key pair (private key stored in the token cache).");
+			}
+			BedrockChain chain = bedrock.authenticate(cache.getXsts().token(), cache.getXsts().userHash(), keyPair);
+			cache.setBedrockChain(chain);
+			save();
+		}
+
+		acquireMultiplayerTokenIfNeeded(progress, cancelled);
+	}
+
+	/**
+	 * Stage 5 (best-effort): PlayFab → franchise → multiplayer token for
+	 * 1.26.x servers. Failures are logged and reported via progress, but do
+	 * not fail the whole sign-in — the legacy chain login is tried instead.
+	 */
+	private void acquireMultiplayerTokenIfNeeded(LoginProgress progress, BooleanSupplier cancelled) {
+		if (cache.isMultiplayerTokenValidAt(now(), EXPIRY_SKEW_SECONDS)) {
+			return;
+		}
+		if (cache.getXboxLive() == null || cache.keyPair() == null) {
 			return;
 		}
 		if (cancelled != null && cancelled.getAsBoolean()) {
-			throw new AuthException("bedrock", "Sign-in cancelled.");
+			return;
 		}
-		progress.onStatus("Requesting your Bedrock identity…");
-		BedrockKeyPair keyPair = cache.keyPair();
-		if (keyPair == null) {
-			keyPair = BedrockKeyPair.generate();
-			cache.setBedrockKeyPairMaterial(keyPair.privateKeyBase64(), keyPair.publicKeyBase64());
+		progress.onStatus("Requesting multiplayer token…");
+		try {
+			var xsts = xbox.authorizeXsts(cache.getXboxLive().token(), MultiplayerTokenClient.PLAYFAB_XSTS_RELYING_PARTY);
+			var playFabLogin = multiplayerTokens.loginWithXbox(xsts.token(), xsts.userHash());
+			cache.setPlayFabId(playFabLogin.playFabId());
+			String authorizationHeader = multiplayerTokens.startFranchiseSession(playFabLogin);
+			var token = multiplayerTokens.startMultiplayerSession(authorizationHeader, cache.keyPair().publicKeyBase64());
+			cache.setMultiplayerToken(token);
 			save();
-			BeLink.LOGGER.debug("Generated a new Bedrock identity key pair (private key stored in the token cache).");
+		} catch (AuthException e) {
+			BeLink.LOGGER.warn("Multiplayer token unavailable at stage {}: {}; continuing with legacy chain login",
+				e.getStage(), e.getMessage());
+			progress.onStatus("Multiplayer token unavailable — trying legacy login…");
 		}
-		BedrockChain chain = bedrock.authenticate(cache.getXsts().token(), cache.getXsts().userHash(), keyPair);
-		cache.setBedrockChain(chain);
-		save();
 	}
 
 	private void save() {

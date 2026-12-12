@@ -35,7 +35,7 @@ against <https://fabricmc.net/develop> for 26.4: Loader 0.20.1, Fabric API
 
 ```bash
 export JAVA_HOME=/path/to/jdk-25   # any JDK 25
-./gradlew build        # builds build/libs/belink-0.4.0.jar
+./gradlew build        # builds build/libs/belink-0.4.1.jar
 ./gradlew test         # unit tests for the auth/config logic
 ./gradlew runClient    # launches a dev client
 ```
@@ -129,6 +129,9 @@ Device code (login.microsoftonline.com/{tenant}/oauth2/v2.0/devicecode)
   → Bedrock certificate chain                multiplayer.minecraft.net/authentication
         generates an ECDSA P-384 key pair, presents its public key,
         returns the signed chain the Bedrock login packet needs
+  → Multiplayer token (for 1.26.x servers)   PlayFab LoginWithXbox →
+        franchise session/start → multiplayer/session/start
+        sent alongside the chain in the login envelope's Token field
 ```
 
 Each stage is an isolated HTTP client with a plain model class

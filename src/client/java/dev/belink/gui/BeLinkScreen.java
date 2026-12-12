@@ -466,8 +466,11 @@ public final class BeLinkScreen extends Screen {
 				if (keyPair == null || tokens.fullLoginChain().isEmpty()) {
 					throw new AuthException("session", "Your sign-in needs a refresh. Click Login to sign in again.", true);
 				}
+				String multiplayerToken = tokens.getMultiplayerToken() != null
+					? tokens.getMultiplayerToken().token() : null;
 				BeLinkClient.get().getConnectionManager().connect(
-					address, tokens.fullLoginChain(), keyPair, auth.displayName());
+					address, tokens.fullLoginChain(), multiplayerToken, tokens.getPlayFabId(),
+					keyPair, auth.displayName());
 			} catch (AuthException e) {
 				BeLink.LOGGER.warn("BeLink join failed at stage {}: {}", e.getStage(), e.getMessage());
 				minecraft.execute(() -> setStatus(e.getMessage(), true));

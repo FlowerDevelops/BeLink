@@ -21,6 +21,8 @@ public final class CachedTokens {
 	private XboxLiveToken xboxLive;
 	private XstsToken xsts;
 	private BedrockChain bedrockChain;
+	private MultiplayerToken multiplayerToken;
+	private String playFabId = "";
 	// PKCS#8 (base64) and SPKI (base64) halves of the Bedrock identity key.
 	// The private half is a credential - never log it.
 	private String bedrockPrivateKeyBase64;
@@ -48,6 +50,26 @@ public final class CachedTokens {
 
 	public void setXsts(XstsToken xsts) {
 		this.xsts = xsts;
+	}
+
+	public MultiplayerToken getMultiplayerToken() {
+		return multiplayerToken;
+	}
+
+	public void setMultiplayerToken(MultiplayerToken multiplayerToken) {
+		this.multiplayerToken = multiplayerToken;
+	}
+
+	public String getPlayFabId() {
+		return playFabId == null ? "" : playFabId;
+	}
+
+	public void setPlayFabId(String playFabId) {
+		this.playFabId = playFabId == null ? "" : playFabId;
+	}
+
+	public boolean isMultiplayerTokenValidAt(Instant now, long skewSeconds) {
+		return multiplayerToken != null && multiplayerToken.isValidAt(now, skewSeconds);
 	}
 
 	public BedrockChain getBedrockChain() {
@@ -129,6 +151,8 @@ public final class CachedTokens {
 		xboxLive = null;
 		xsts = null;
 		bedrockChain = null;
+		multiplayerToken = null;
+		playFabId = "";
 		bedrockPrivateKeyBase64 = null;
 		bedrockPublicKeyBase64 = null;
 	}
@@ -179,6 +203,17 @@ public final class CachedTokens {
 			chain.addProperty("identityUuid", bedrockChain.identityUuid());
 			chain.addProperty("displayName", bedrockChain.displayName());
 			json.add("bedrockChain", chain);
+		}
+		if (multiplayerToken != null) {
+			JsonObject tokenJson = new JsonObject();
+			tokenJson.addProperty("token", multiplayerToken.token());
+			if (multiplayerToken.expiresAt() != null) {
+				tokenJson.addProperty("expiresAtEpochMs", multiplayerToken.expiresAt().toEpochMilli());
+			}
+			json.add("multiplayerToken", tokenJson);
+		}
+		if (playFabId != null && !playFabId.isBlank()) {
+			json.addProperty("playFabId", playFabId);
 		}
 		if (bedrockPrivateKeyBase64 != null) {
 			json.addProperty("bedrockPrivateKeyBase64", bedrockPrivateKeyBase64);
@@ -241,6 +276,16 @@ public final class CachedTokens {
 					!string(chainJson, "identityUuid").isBlank() ? string(chainJson, "identityUuid") : parsed.identityUuid(),
 					!string(chainJson, "displayName").isBlank() ? string(chainJson, "displayName") : parsed.displayName());
 			}
+		}
+		if (json.has("multiplayerToken") && json.get("multiplayerToken").isJsonObject()) {
+			JsonObject tokenJson = json.getAsJsonObject("multiplayerToken");
+			String token = string(tokenJson, "token");
+			if (!token.isBlank()) {
+				cache.multiplayerToken = new MultiplayerToken(token, instantMs(tokenJson, "expiresAtEpochMs"));
+			}
+		}
+		if (json.has("playFabId") && json.get("playFabId").isJsonPrimitive()) {
+			cache.playFabId = json.get("playFabId").getAsString();
 		}
 		if (json.has("bedrockPrivateKeyBase64") && json.get("bedrockPrivateKeyBase64").isJsonPrimitive()) {
 			cache.bedrockPrivateKeyBase64 = json.get("bedrockPrivateKeyBase64").getAsString();

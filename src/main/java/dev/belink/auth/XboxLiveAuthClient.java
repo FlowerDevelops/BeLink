@@ -69,6 +69,11 @@ public final class XboxLiveAuthClient {
 
 	/** Exchanges the XBL user token for a Bedrock-scoped XSTS token. */
 	public XstsToken authorizeXsts(String xboxLiveToken) throws AuthException {
+		return authorizeXsts(xboxLiveToken, BEDROCK_XSTS_RELYING_PARTY);
+	}
+
+	/** Exchanges the XBL user token for an XSTS token scoped to {@code relyingParty}. */
+	public XstsToken authorizeXsts(String xboxLiveToken, String relyingParty) throws AuthException {
 		JsonObject properties = new JsonObject();
 		properties.addProperty("SandboxId", "RETAIL");
 		JsonArray userTokens = new JsonArray();
@@ -76,7 +81,7 @@ public final class XboxLiveAuthClient {
 		properties.add("UserTokens", userTokens);
 		JsonObject body = new JsonObject();
 		body.add("Properties", properties);
-		body.addProperty("RelyingParty", BEDROCK_XSTS_RELYING_PARTY);
+		body.addProperty("RelyingParty", relyingParty);
 		body.addProperty("TokenType", "JWT");
 
 		AuthHttpClient.Response response = http.postJson(XSTS_AUTHORIZE_URL, GSON.toJson(body),

@@ -88,6 +88,35 @@ class NetClassesTest {
 		assertTrue(verifier.verify(rawToDer(rawSignature)));
 	}
 
+	@Test
+	void fullEnvelopeCarriesChainAndToken() {
+		BedrockKeyPair keyPair = BedrockKeyPair.generate();
+		List<String> chain = List.of("head.jwt.token", "mojang.jwt.token", "identity.jwt.token");
+		LoginPacket packet = BedrockLogin.createLoginPacket(chain, "fake.multiplayer.token", "PF123",
+			keyPair, "TestPlayer", "play.example.com:19132");
+		assertTrue(packet.getAuthPayload() instanceof FullAuthPayload);
+		FullAuthPayload full = (FullAuthPayload) packet.getAuthPayload();
+		assertEquals(chain, full.getChain());
+		assertEquals("fake.multiplayer.token", full.getToken());
+
+		String authJwt = LoginSerializerFull.INSTANCE.writeAuthJwt(full);
+		assertTrue(authJwt.contains("\"AuthenticationType\":0"), authJwt);
+		assertTrue(authJwt.contains("\"Token\":\"fake.multiplayer.token\""), authJwt);
+		assertTrue(authJwt.contains("identity.jwt.token"), authJwt);
+
+		var decoded = LoginSerializerFull.INSTANCE.readAuthJwt(authJwt);
+		assertTrue(decoded instanceof FullAuthPayload);
+		FullAuthPayload roundTrip = (FullAuthPayload) decoded;
+		assertEquals(chain, roundTrip.getChain());
+		assertEquals("fake.multiplayer.token", roundTrip.getToken());
+
+		String body = new String(Base64.getUrlDecoder().decode(pad(packet.getClientJwt().split("\\.")[1])),
+			java.nio.charset.StandardCharsets.UTF_8);
+		assertTrue(body.contains("\"PlayFabId\":\"PF123\""), body);
+		// SkinData is raw RGBA: 64*64*4 bytes -> base64 length 21848 (with padding).
+		assertTrue(body.contains("\"SkinImageWidth\":64"), body);
+	}
+
 	private static String pad(String segment) {
 		int remainder = segment.length() % 4;
 		return remainder == 0 ? segment : segment + "=".repeat(4 - remainder);

@@ -113,6 +113,12 @@ public final class BedrockConnectionManager {
 	 */
 	public void connect(ServerAddress address, List<String> fullLoginChain,
 		BedrockKeyPair keyPair, String gamertag) {
+		connect(address, fullLoginChain, null, null, keyPair, gamertag);
+	}
+
+	public void connect(ServerAddress address, List<String> fullLoginChain,
+		String multiplayerToken, String playFabId,
+		BedrockKeyPair keyPair, String gamertag) {
 		// NOTE: do not hold the manager lock while awaiting the connect
 		// future below — initSession (on the Netty event loop) needs it to
 		// publish the session, and blocking the event loop would stall the
@@ -120,7 +126,7 @@ public final class BedrockConnectionManager {
 		synchronized (this) {
 			disconnectLocked("disconnect.disconnected");
 			state = State.CONNECTING;
-			connectedAddress = target(address).toString();
+			connectedAddress = address.toString();
 			statusText = "Connecting to " + connectedAddress + "…";
 			packetsReceived.set(0);
 			dimensionId = -1;
@@ -128,7 +134,7 @@ public final class BedrockConnectionManager {
 			eventLoopGroup = new NioEventLoopGroup(1);
 		}
 
-		LoginPacket loginPacket = BedrockLogin.createLoginPacket(fullLoginChain, keyPair, gamertag, address.toString());
+		LoginPacket loginPacket = BedrockLogin.createLoginPacket(fullLoginChain, multiplayerToken, playFabId, keyPair, gamertag, address.toString());
 		SessionHandler handler = new SessionHandler(keyPair, loginPacket, address);
 		java.util.concurrent.atomic.AtomicBoolean rakConnected = new java.util.concurrent.atomic.AtomicBoolean(false);
 		Bootstrap bootstrap = new Bootstrap()
@@ -139,7 +145,7 @@ public final class BedrockConnectionManager {
 				@Override
 				protected void initSession(BedrockClientSession newSession) {
 					BeLink.LOGGER.info("Bedrock session created for {} (rakConnected={})", connectedAddress, rakConnected.get());
-					newSession.setCodec(BedrockProtocolInfo.latestCodec());
+					newSession.setCodec(BedrockProtocolInfo.loginCodec());
 					newSession.setPacketHandler(handler);
 					handler.bind(newSession);
 					synchronized (BedrockConnectionManager.this) {
