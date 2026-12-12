@@ -6,10 +6,15 @@ import dev.belink.BeLink;
 import dev.belink.auth.model.BedrockKeyPair;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelOption;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioDatagramChannel;
+import org.cloudburstmc.netty.channel.nethernet.NetherNetChannelFactory;
+import org.cloudburstmc.netty.channel.nethernet.config.NetherChannelOption;
+import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetHTTPClientSignaling;
 import org.cloudburstmc.netty.channel.raknet.RakChannelFactory;
 import org.cloudburstmc.netty.channel.raknet.config.RakChannelOption;
+import org.cloudburstmc.netty.util.nethernet.OperatorIdentity;
 import org.cloudburstmc.protocol.bedrock.BedrockClientSession;
 import org.cloudburstmc.protocol.bedrock.BedrockSession;
 import org.cloudburstmc.protocol.bedrock.codec.v2259.Bedrock_v2259;
@@ -293,10 +298,25 @@ public final class BedrockConnectionManager {
 			eventLoopGroup = new NioEventLoopGroup(1);
 		}
 
-		// Pre-flight RakNet ping (no lock held): distinguishes "server
-		// unreachable / UDP blocked" from protocol/login failures and
-		// reports the server's advertised Bedrock protocol version.
-		String[] motd = rakNetPing(address);
+		// Transport selection (no lock held): probe NetherNet HTTP signalling
+		// first; servers that answer /v1/join (BDS/PNX 26.60+) are reached
+		// over WebRTC, everything else falls back to RakNet UDP. The RakNet
+		// ping below remains the diagnostic for the RakNet path.
+		NetherNetProbe.Result nnProbe = NetherNetProbe.probe(address);
+		boolean useNetherNet = nnProbe.supported();
+		if (useNetherNet) {
+			BeLink.LOGGER.info("NetherNet signalling at {}: name={} protocol={} version={} — using NetherNet transport",
+				target, nnProbe.name(), nnProbe.protocol(), nnProbe.version());
+			int ourProtocol = Bedrock_v2259.CODEC.getProtocolVersion();
+			if (nnProbe.protocol() > 0 && nnProbe.protocol() != ourProtocol) {
+				BeLink.LOGGER.warn("Server {} speaks Bedrock protocol {}; BeLink speaks {}. "
+					+ "The server will likely reject login with a version error.", target, nnProbe.protocol(), ourProtocol);
+				setStatus(State.CONNECTING, "Server protocol " + nnProbe.protocol() + " differs from BeLink's "
+					+ ourProtocol + " — trying anyway…");
+			}
+		}
+
+		String[] motd = useNetherNet ? null : rakNetPing(address);
 		if (motd != null) {
 			String protocol = motd.length > 2 ? motd[2] : "?";
 			String version = motd.length > 3 ? motd[3] : "?";
@@ -321,26 +341,34 @@ public final class BedrockConnectionManager {
 		LoginPacket loginPacket = BedrockLogin.createLoginPacket(fullLoginChain, multiplayerToken, playFabId, keyPair, gamertag, address.toString());
 		SessionHandler handler = new SessionHandler(keyPair, loginPacket, address);
 		java.util.concurrent.atomic.AtomicBoolean rakConnected = new java.util.concurrent.atomic.AtomicBoolean(false);
-		Bootstrap bootstrap = new Bootstrap()
-			.group(eventLoopGroup)
-			.channelFactory(RakChannelFactory.client(NioDatagramChannel.class))
-			.option(RakChannelOption.RAK_PROTOCOL_VERSION, Bedrock_v2259.CODEC.getRaknetProtocolVersion())
-			.handler(new BedrockClientInitializer() {
+		BedrockClientInitializer initializer = useNetherNet
+			? new NetherNetClientInitializer() {
 				@Override
 				protected void initSession(BedrockClientSession newSession) {
-					BeLink.LOGGER.info("Bedrock session created for {} (rakConnected={})", connectedAddress, rakConnected.get());
-					newSession.setCodec(BedrockProtocolInfo.loginCodec());
-					newSession.setPacketHandler(handler);
-					handler.bind(newSession);
-					synchronized (BedrockConnectionManager.this) {
-						session = newSession;
-					}
-					// initSession fires at channel registration, possibly
-					// before the RakNet handshake completes; the first
-					// packet is only sent once connect() succeeds (below).
-					handler.maybeSendRequestSettings(rakConnected.get());
+					initBedrockSession(newSession, handler, rakConnected);
 				}
-			});
+			}
+			: new BedrockClientInitializer() {
+				@Override
+				protected void initSession(BedrockClientSession newSession) {
+					initBedrockSession(newSession, handler, rakConnected);
+				}
+			};
+		Bootstrap bootstrap = new Bootstrap().group(eventLoopGroup);
+		if (useNetherNet) {
+			bootstrap.channelFactory(NetherNetChannelFactory.client(NetherNetHTTPClientSignaling::new));
+			bootstrap.option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 15_000);
+			bootstrap.option(NetherChannelOption.NETHER_CLIENT_HANDSHAKE_TIMEOUT_MS, 15_000);
+			bootstrap.option(NetherChannelOption.NETHER_CLIENT_MAX_HANDSHAKE_ATTEMPTS, 1);
+			OperatorIdentity identity = createClientIdentity(keyPair, multiplayerToken);
+			if (identity != null) {
+				bootstrap.option(NetherChannelOption.NETHER_CLIENT_IDENTITY, identity);
+			}
+		} else {
+			bootstrap.channelFactory(RakChannelFactory.client(NioDatagramChannel.class));
+			bootstrap.option(RakChannelOption.RAK_PROTOCOL_VERSION, Bedrock_v2259.CODEC.getRaknetProtocolVersion());
+		}
+		bootstrap.handler(initializer);
 
 		ChannelFuture future;
 		try {
@@ -350,7 +378,8 @@ public final class BedrockConnectionManager {
 			return;
 		}
 		future.addListener(f -> {
-			BeLink.LOGGER.info("RakNet connect future complete: success={} cause={}", f.isSuccess(), f.cause());
+			BeLink.LOGGER.info("{} connect future complete: success={} cause={}",
+				useNetherNet ? "NetherNet" : "RakNet", f.isSuccess(), f.cause());
 			if (f.isSuccess()) {
 				rakConnected.set(true);
 				handler.maybeSendRequestSettings(true);
@@ -367,13 +396,53 @@ public final class BedrockConnectionManager {
 				|| cause.getClass().getSimpleName().toLowerCase(java.util.Locale.ROOT).contains("timeout")
 				|| (cause.getMessage() != null
 					&& cause.getMessage().toLowerCase(java.util.Locale.ROOT).contains("timeout"));
-			if (timedOut) {
+			if (timedOut && useNetherNet) {
+				fail("Could not reach " + target + " — NetherNet signalling/WebRTC handshake timed out. "
+					+ "Is the server online, and are TCP+UDP " + address.port() + " open in the firewall?");
+			} else if (timedOut) {
 				fail("Could not reach " + target + " — no answer on UDP port " + address.port()
 					+ ". Is the server online, and is UDP open in the firewall? (Bedrock servers use UDP, default 19132.)");
 			} else {
 				String causeText = " (" + friendlyCause(cause) + ")";
 				fail("Could not connect to " + target + causeText + ". Is the server online and the port correct? (Bedrock default port is 19132)");
 			}
+		}
+	}
+
+	/** Shared Bedrock session setup for both transports (Netty thread). */
+	private void initBedrockSession(BedrockClientSession newSession, SessionHandler handler,
+		java.util.concurrent.atomic.AtomicBoolean transportConnected) {
+		BeLink.LOGGER.info("Bedrock session created for {} (transportConnected={})", connectedAddress, transportConnected.get());
+		newSession.setCodec(BedrockProtocolInfo.loginCodec());
+		newSession.setPacketHandler(handler);
+		handler.bind(newSession);
+		synchronized (this) {
+			session = newSession;
+		}
+		// initSession fires at channel registration, possibly before the
+		// transport handshake completes; the first packet is only sent
+		// once connect() succeeds (below).
+		handler.maybeSendRequestSettings(transportConnected.get());
+	}
+
+	/**
+	 * Builds the NetherNet client identity (SDP offer assertion) for one
+	 * connection. Prefers the retail multiplayer token issued for our login
+	 * key pair; falls back to a freshly generated operator identity.
+	 */
+	private static OperatorIdentity createClientIdentity(BedrockKeyPair keyPair, String multiplayerToken) {
+		try {
+			if (multiplayerToken != null && !multiplayerToken.isBlank() && keyPair != null) {
+				return OperatorIdentity.fromToken(
+					new java.security.KeyPair(keyPair.publicKey(), keyPair.privateKey()),
+					multiplayerToken,
+					"https://authorization.franchise.minecraft-services.net/");
+			}
+			BeLink.LOGGER.warn("No multiplayer token for NetherNet identity; using a generated operator identity (validating servers may refuse)");
+			return OperatorIdentity.generate("BeLink");
+		} catch (Exception e) {
+			BeLink.LOGGER.warn("Could not create NetherNet client identity: {}", e.getMessage());
+			return null;
 		}
 	}
 

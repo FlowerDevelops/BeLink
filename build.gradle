@@ -40,6 +40,17 @@ dependencies {
 	// CloudburstMC Protocol (Bedrock codec/connection + RakNet transport), for
 	// later milestones. Milestone 1 only needs it on the classpath and bundled.
 	implementation "org.cloudburstmc.protocol:bedrock-connection:${project.cloudburst_version}"
+	// NetherNet (WebRTC) transport for Bedrock 26.60+ servers (BDS/PNX dropped
+	// RakNet). Pair with RakNet transport CR6 below (same Network build) and
+	// the libdatachannel arch-detect natives (all platforms, loaded from the
+	// nested jar at runtime).
+	implementation "org.cloudburstmc.netty:netty-transport-nethernet:2.0.0.CR6-SNAPSHOT"
+	// Explicit so conflict resolution upgrades bedrock-connection's CR4
+	// transitive to the CR6 build paired with NetherNet (Geyser's pairing).
+	implementation "org.cloudburstmc.netty:netty-transport-raknet:2.0.0.CR6-SNAPSHOT"
+	implementation "org.cloudburstmc.netty:netty-transport-common:2.0.0.CR6-SNAPSHOT"
+	implementation "dev.opencollab:libdatachannel-java-arch-detect:0.24.6.0-SNAPSHOT"
+	implementation "org.bitbucket.b_c:jose4j:0.9.6"
 
 	// Jar-in-jar: bundle the Cloudburst artifacts (and the transitives that
 	// Minecraft does not already provide) inside the mod jar so the finished
@@ -57,8 +68,13 @@ dependencies {
 	include "org.cloudburstmc.protocol:bedrock-connection:${project.cloudburst_version}"
 	include "org.cloudburstmc.protocol:bedrock-codec:${project.cloudburst_version}"
 	include "org.cloudburstmc.protocol:common:${project.cloudburst_version}"
-	include "org.cloudburstmc.netty:netty-transport-raknet:1.1.0.CR4-SNAPSHOT"
-	include "org.cloudburstmc.netty:netty-transport-common:1.1.0.CR4-SNAPSHOT"
+	include "org.cloudburstmc.netty:netty-transport-raknet:2.0.0.CR6-SNAPSHOT"
+	include "org.cloudburstmc.netty:netty-transport-common:2.0.0.CR6-SNAPSHOT"
+	include "org.cloudburstmc.netty:netty-transport-nethernet:2.0.0.CR6-SNAPSHOT"
+	include "dev.opencollab:libdatachannel-java-arch-detect:0.24.6.0-SNAPSHOT"
+	include "org.bouncycastle:bcpkix-jdk18on:1.85"
+	include "org.bouncycastle:bcprov-jdk18on:1.85"
+	include "org.bouncycastle:bcutil-jdk18on:1.85"
 	include "io.netty:netty-codec-haproxy:4.2.19.Final"
 	include "org.cloudburstmc:nbt:3.1.0.Final"
 	include "org.cloudburstmc.math:immutable:2.0-SNAPSHOT"
