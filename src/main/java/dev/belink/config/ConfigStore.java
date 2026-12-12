@@ -18,7 +18,7 @@ import java.nio.file.Path;
  * <p>Writes happen immediately when the user edits a field in the BeLink
  * screen, so the file on disk always matches what is shown in the UI.
  * This file contains no secrets (public-client credentials only); tokens
- * live in a separate file handled by {@link TokenStore}.</p>
+ * live in a separate file handled by {@link AccountStore}.</p>
  */
 public final class ConfigStore {
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();

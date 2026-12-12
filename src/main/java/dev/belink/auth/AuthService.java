@@ -5,8 +5,8 @@ import dev.belink.auth.model.BedrockChain;
 import dev.belink.auth.model.BedrockKeyPair;
 import dev.belink.auth.model.CachedTokens;
 import dev.belink.auth.model.MicrosoftTokens;
+import dev.belink.config.AccountStore;
 import dev.belink.config.BeLinkConfig;
-import dev.belink.config.TokenStore;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -37,22 +37,22 @@ public final class AuthService {
 	/** Tokens expiring within this window are treated as already expired. */
 	public static final long EXPIRY_SKEW_SECONDS = 60;
 
-	private final CachedTokens cache;
-	private final TokenStore tokenStore;
+	private CachedTokens cache;
+	private final AccountStore accountStore;
 	private final MicrosoftAuthClient microsoft;
 	private final XboxLiveAuthClient xbox;
 	private final BedrockAuthClient bedrock;
 	private final Clock clock;
 
-	public AuthService(CachedTokens cache, TokenStore tokenStore,
+	public AuthService(AccountStore accountStore,
 		MicrosoftAuthClient microsoft, XboxLiveAuthClient xbox, BedrockAuthClient bedrock) {
-		this(cache, tokenStore, microsoft, xbox, bedrock, Clock.systemUTC());
+		this(accountStore, microsoft, xbox, bedrock, Clock.systemUTC());
 	}
 
-	public AuthService(CachedTokens cache, TokenStore tokenStore,
+	public AuthService(AccountStore accountStore,
 		MicrosoftAuthClient microsoft, XboxLiveAuthClient xbox, BedrockAuthClient bedrock, Clock clock) {
-		this.cache = cache;
-		this.tokenStore = tokenStore;
+		this.accountStore = accountStore;
+		this.cache = accountStore.activeOrNewTokens();
 		this.microsoft = microsoft;
 		this.xbox = xbox;
 		this.bedrock = bedrock;
@@ -61,6 +61,24 @@ public final class AuthService {
 
 	public CachedTokens getCache() {
 		return cache;
+	}
+
+	/** Points the service at another account's tokens (account switcher). Render-thread/GUI use. */
+	public void setCache(CachedTokens cache) {
+		this.cache = cache == null ? accountStore.activeOrNewTokens() : cache;
+	}
+
+	/**
+	 * Starts operating on a brand-new, empty account. The next successful
+	 * login registers it as an additional profile in the account switcher
+	 * (de-duplicated by gamertag/XUID if it turns out to be the same player).
+	 */
+	public void beginNewAccount() {
+		this.cache = new CachedTokens();
+	}
+
+	public AccountStore getAccountStore() {
+		return accountStore;
 	}
 
 	public boolean isSignedIn() {
@@ -146,11 +164,18 @@ public final class AuthService {
 		return cache.fullLoginChain();
 	}
 
-	/** Clears every cached credential, in memory and on disk. */
-	public synchronized void logout() {
+	/**
+	 * Removes the active account entirely (its tokens are deleted from the
+	 * account store) and switches to the next remaining account, if any.
+	 *
+	 * @return the removed account's label (gamertag), or "" if there was none
+	 */
+	public synchronized String logout() {
+		String removedLabel = accountStore.removeAccountFor(cache);
 		cache.clear();
-		tokenStore.clear();
-		BeLink.LOGGER.info("BeLink credentials cleared (signed out).");
+		cache = accountStore.activeOrNewTokens();
+		BeLink.LOGGER.info("BeLink account {} removed (signed out).", removedLabel.isBlank() ? "<unknown>" : removedLabel);
+		return removedLabel;
 	}
 
 	/**
@@ -201,7 +226,7 @@ public final class AuthService {
 	}
 
 	private void save() {
-		tokenStore.save(cache);
+		accountStore.saveTokens(cache);
 	}
 
 	private Instant now() {

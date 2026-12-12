@@ -29,7 +29,7 @@ against <https://fabricmc.net/develop> for 26.4: Loader 0.20.1, Fabric API
 
 ```bash
 export JAVA_HOME=/path/to/jdk-25   # any JDK 25
-./gradlew build        # builds build/libs/belink-0.2.0.jar
+./gradlew build        # builds build/libs/belink-0.3.0.jar
 ./gradlew test         # unit tests for the auth/config logic
 ./gradlew runClient    # launches a dev client
 ```
@@ -86,7 +86,12 @@ BeLink signs you in with Microsoft's OAuth2 **device code flow** as a
    open the link in a browser, enter the code (or use **Copy code**), and
    sign in with the Microsoft account that owns Minecraft, approving the
    sign-in. Progress is shown in the menu; then it reads *Signed in as …*.
-4. **Logout** clears all cached credentials.
+4. **Logout** removes the active account's cached credentials.
+5. **Switch account** (shown while signed in) opens the account switcher:
+   pick any saved account to make it active, or use **+ Add account** to
+   sign in with another Microsoft account. Switching just changes which
+   account's tokens BeLink uses — logging in as the same player again
+   updates that account instead of duplicating it.
 
 If the client ID is missing, Login explains what's needed instead of failing
 with an error dump.
@@ -96,7 +101,7 @@ with an error dump.
 | File | Contents |
 |---|---|
 | `config/belink.json` | Azure credentials: `clientId`, `tenant` (default `consumers`), `scopes`. Safe to edit by hand; the menu edits the same file. |
-| `config/belink-tokens.json` | **Secrets**: Microsoft access/refresh tokens, Xbox/XSTS tokens, the Bedrock certificate chain, and the Bedrock private key. Written owner-only (`rw-------`) where supported. **Never share this file** — anyone holding it can sign in as you until you log out / revoke the session. |
+| `config/belink-tokens.json` | **Secrets for every saved account**: Microsoft access/refresh tokens, Xbox/XSTS tokens, Bedrock certificate chains, and Bedrock private keys, plus which account is active. Written owner-only (`rw-------`) where supported. **Never share this file** — anyone holding it can sign in as you until you log out / revoke the session. |
 
 ## How sign-in works
 
@@ -131,9 +136,21 @@ src/main/java/dev/belink/
   net/                   embedded CloudburstMC protocol (used from milestone 2)
 src/client/java/dev/belink/
   client/                Fabric client entry point, menu-button hooks
-  gui/                   the BeLink screen
-src/test/java/dev/belink/  unit tests (config, JWT/chain parsing, signing, redaction)
+  gui/                   the BeLink screen + Ore-style buttons
+src/test/java/dev/belink/  unit tests (config, accounts, JWT/chain parsing, signing, redaction)
 ```
+
+## Credits
+
+- **CloudburstMC Protocol** (Apache-2.0) — the Bedrock protocol/RakNet
+  libraries this mod is built on; see its license in the bundled jars.
+- **Ore UI styling**: BeLink's buttons and panel layout recreate Mojang's
+  Ore UI design system (primary/secondary buttons, header strip, dark
+  panels) from the design as documented and pictured on the
+  [Minecraft Wiki — Ore UI](https://minecraft.wiki/w/Ore_UI) and its
+  [Development Gallery](https://minecraft.wiki/w/Ore_UI/Development_Gallery).
+  The widget code and logo are original; colours follow the public Ore
+  token palette. Ore UI screenshots © Mojang/Microsoft, via the wiki.
 
 ## License
 

@@ -3,6 +3,7 @@ package dev.belink.gui;
 import dev.belink.BeLink;
 import dev.belink.auth.AuthException;
 import dev.belink.auth.LoginProgress;
+import dev.belink.auth.model.AccountProfile;
 import dev.belink.auth.model.DeviceCode;
 import dev.belink.client.BeLinkClient;
 import dev.belink.config.BeLinkConfig;
@@ -14,6 +15,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.FormattedCharSequence;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -21,18 +23,20 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ThreadFactory;
 
 /**
- * The BeLink menu, styled after Bedrock's Ore UI: a dark rounded panel,
- * the BeLink logo, one green primary action (Login), quiet secondary
- * actions, and the Azure credential fields tucked away behind an
- * <em>Advanced settings</em> toggle (they only appear if no client ID is
- * configured, or when the user asks for them).
+ * The BeLink menu, styled after Bedrock's Ore UI (see the Minecraft Wiki
+ * <i>Ore UI / Development Gallery</i> sign-in and profile screens): a dark
+ * rounded panel with a lighter header strip, the BeLink logo, one green
+ * primary action (Login), quiet secondary actions, an account switcher
+ * (shown when signed in), and the Azure credential fields tucked behind an
+ * <em>Advanced settings</em> toggle.
  *
  * <p>All network work runs on a single background thread; progress callbacks
  * are marshalled back to the render thread with {@code Minecraft.execute}.
  * Closing the screen cancels an in-flight login.</p>
  */
 public final class BeLinkScreen extends Screen {
-	public static final Identifier LOGO_ID = Identifier.fromNamespaceAndPath(BeLink.MOD_ID, "icon");
+	public static final Identifier LOGO_ID =
+		Identifier.fromNamespaceAndPath(BeLink.MOD_ID, "textures/gui/belink_logo");
 
 	private static final int WHITE = 0xFFFFFF;
 	private static final int TEXT = 0xFFF4F6F9;
@@ -42,7 +46,9 @@ public final class BeLinkScreen extends Screen {
 	private static final int GREEN_DOT = 0xFF6CC349;
 	private static final int GREY_DOT = 0xFF8C8D90;
 	private static final int PANEL_BG = 0xF21E1E1F;
-	private static final int PANEL_EDGE = 0xFF48494A;
+	private static final int HEADER_BG = 0xFF3F3F40;
+	private static final int HEADER_RULE = 0xFF141414;
+	private static final int HEADER_HEIGHT = 40;
 
 	private static final ExecutorService LOGIN_EXECUTOR = Executors.newSingleThreadExecutor(new ThreadFactory() {
 		@Override
@@ -62,8 +68,12 @@ public final class BeLinkScreen extends Screen {
 	private OreButton loginButton;
 	private OreButton logoutButton;
 	private OreButton copyButton;
+	private OreButton switchButton;
+	private OreButton addAccountButton;
 	private OreButton advancedToggleButton;
 	private OreButton doneButton;
+	private final List<OreButton> accountRows = new ArrayList<>();
+	private final List<AccountProfile> accountRowProfiles = new ArrayList<>();
 
 	// UI state, only touched on the render thread except where noted.
 	private volatile boolean busy;
@@ -72,6 +82,7 @@ public final class BeLinkScreen extends Screen {
 	private String statusText;
 	private boolean statusIsError;
 	private boolean showAdvanced;
+	private boolean showAccounts;
 	private Future<?> loginFuture;
 
 	// Layout, recomputed by relayout() (render thread only).
@@ -116,6 +127,16 @@ public final class BeLinkScreen extends Screen {
 			OreButton.Variant.SECONDARY, this::onLogoutPressed);
 		copyButton = new OreButton(0, 0, 140, 22, Component.literal("Copy code"),
 			OreButton.Variant.SECONDARY, this::onCopyPressed);
+		switchButton = new OreButton(0, 0, 190, 22, Component.literal("Switch account"),
+			OreButton.Variant.SECONDARY, () -> {
+				showAccounts = !showAccounts;
+				if (showAccounts) {
+					syncAccountRows();
+				}
+				relayout();
+			});
+		addAccountButton = new OreButton(0, 0, 10, 22, Component.literal("+ Add account"),
+			OreButton.Variant.SECONDARY, this::onAddAccountPressed);
 		advancedToggleButton = new OreButton(0, 0, 190, 22, Component.literal("Advanced settings"),
 			OreButton.Variant.SECONDARY, () -> {
 				showAdvanced = !showAdvanced;
@@ -126,6 +147,8 @@ public final class BeLinkScreen extends Screen {
 		addRenderableWidget(loginButton);
 		addRenderableWidget(logoutButton);
 		addRenderableWidget(copyButton);
+		addRenderableWidget(switchButton);
+		addRenderableWidget(addAccountButton);
 		addRenderableWidget(advancedToggleButton);
 		addRenderableWidget(doneButton);
 
@@ -145,6 +168,7 @@ public final class BeLinkScreen extends Screen {
 				BeLinkClient.get().getConfigStore().save(config);
 			});
 
+		syncAccountRows();
 		relayout();
 	}
 
@@ -159,9 +183,60 @@ public final class BeLinkScreen extends Screen {
 	}
 
 	/**
+	 * Rebuilds the account-switcher rows from the account store: one
+	 * full-width button per saved account (green = current), like the
+	 * list rows on Ore UI profile screens.
+	 */
+	private void syncAccountRows() {
+		for (OreButton row : accountRows) {
+			removeWidget(row);
+		}
+		accountRows.clear();
+		accountRowProfiles.clear();
+		AccountProfile active = BeLinkClient.get().getAccountStore().getActiveAccount();
+		for (AccountProfile profile : BeLinkClient.get().getAccounts()) {
+			boolean current = profile == active;
+			String label = profile.displayLabel() + (current ? "  (current)" : "");
+			OreButton row = new OreButton(0, 0, 10, 22, Component.literal(label),
+				current ? OreButton.Variant.PRIMARY : OreButton.Variant.SECONDARY,
+				() -> onAccountRowPressed(profile.getId()));
+			addRenderableWidget(row);
+			accountRows.add(row);
+			accountRowProfiles.add(profile);
+		}
+	}
+
+	private void onAccountRowPressed(String accountId) {
+		if (busy) {
+			return;
+		}
+		AccountProfile active = BeLinkClient.get().getAccountStore().getActiveAccount();
+		showAccounts = false;
+		if (active != null && !accountId.equals(active.getId())) {
+			BeLinkClient.get().switchAccount(accountId);
+			syncAccountRows();
+			String name = BeLinkClient.get().getAuthService().displayName();
+			setStatus(name.isBlank() ? "Signed in" : "Signed in as " + name + ".", false);
+		} else {
+			relayout();
+		}
+	}
+
+	private void onAddAccountPressed() {
+		if (busy) {
+			return;
+		}
+		showAccounts = false;
+		// Login into a fresh profile; on success it joins the switcher
+		// (de-duplicated in the store if it's the same player).
+		BeLinkClient.get().getAuthService().beginNewAccount();
+		syncAccountRows();
+		onLoginPressed();
+	}
+
+	/**
 	 * Recomputes every widget position from the current state (screen size,
-	 * whether the device-code block is showing, whether advanced settings are
-	 * expanded). Render-thread only.
+	 * device-code block, account switcher, advanced fields). Render-thread only.
 	 */
 	private void relayout() {
 		panelWidth = Math.min(360, Math.max(170, width - 32));
@@ -171,8 +246,8 @@ public final class BeLinkScreen extends Screen {
 		innerWidth = panelWidth - 32;
 		int centerX = width / 2;
 
-		headerY = panelY + 10;
-		int cursor = headerY + 34 + 8;
+		headerY = panelY + 8;
+		int cursor = panelY + HEADER_HEIGHT + 10;
 
 		statusY = cursor;
 		int statusLines = Math.min(3, Math.max(1,
@@ -209,12 +284,47 @@ public final class BeLinkScreen extends Screen {
 			deviceY = -1;
 		}
 
-		advancedToggleButton.setX(centerX - 95);
+		// Toggle row: [Switch account | Advanced settings] when signed in,
+		// otherwise just Advanced settings centred.
+		boolean signedIn = BeLinkClient.get().getAuthService().isSignedIn();
+		switchButton.setVisible(signedIn);
+		switchButton.setMessage(Component.literal(showAccounts ? "Hide accounts" : "Switch account"));
+		if (signedIn) {
+			switchButton.setX(innerX);
+			switchButton.setY(cursor);
+			switchButton.setWidth(halfWidth);
+			switchButton.setHeight(22);
+			advancedToggleButton.setX(innerX + halfWidth + 8);
+			advancedToggleButton.setWidth(halfWidth);
+		} else {
+			advancedToggleButton.setX(centerX - 95);
+			advancedToggleButton.setWidth(190);
+		}
 		advancedToggleButton.setY(cursor);
-		advancedToggleButton.setWidth(190);
 		advancedToggleButton.setHeight(22);
 		advancedToggleButton.setMessage(Component.literal(showAdvanced ? "Hide advanced" : "Advanced settings"));
 		cursor += 22 + 8;
+
+		// Account switcher rows + add-account row.
+		boolean showSwitcher = showAccounts && signedIn;
+		for (OreButton row : accountRows) {
+			row.setVisible(showSwitcher);
+			row.setX(innerX);
+			row.setY(cursor);
+			row.setWidth(innerWidth);
+			row.setHeight(22);
+			if (showSwitcher) {
+				cursor += 22 + 4;
+			}
+		}
+		addAccountButton.setVisible(showSwitcher);
+		addAccountButton.setX(innerX);
+		addAccountButton.setY(cursor);
+		addAccountButton.setWidth(innerWidth);
+		addAccountButton.setHeight(22);
+		if (showSwitcher) {
+			cursor += 22 + 8;
+		}
 
 		if (showAdvanced) {
 			fieldsTop = cursor;
@@ -266,7 +376,6 @@ public final class BeLinkScreen extends Screen {
 		if (validation != null) {
 			if (!showAdvanced) {
 				showAdvanced = true;
-				relayout();
 			}
 			setStatus(validation, true);
 			return;
@@ -277,7 +386,6 @@ public final class BeLinkScreen extends Screen {
 		cancelled = false;
 		deviceCode = null;
 		setStatus("Contacting Microsoft…", false);
-		relayout();
 
 		LoginProgress progress = new LoginProgress() {
 			@Override
@@ -285,7 +393,6 @@ public final class BeLinkScreen extends Screen {
 				minecraft.execute(() -> {
 					deviceCode = code;
 					setStatus("Waiting for you to sign in in your browser…", false);
-					relayout();
 				});
 			}
 
@@ -299,17 +406,22 @@ public final class BeLinkScreen extends Screen {
 			try {
 				BeLinkClient.get().getAuthService().loginWithDeviceCode(snapshot, progress, () -> cancelled);
 				minecraft.execute(() -> {
+					showAccounts = false;
+					busy = false;
+					deviceCode = null;
+					syncAccountRows();
 					if (!cancelled) {
 						String name = BeLinkClient.get().getAuthService().displayName();
 						setStatus(name.isBlank() ? "Signed in." : "Signed in as " + name + ".", false);
+					} else {
+						relayout();
 					}
-					busy = false;
-					deviceCode = null;
-					relayout();
 				});
 			} catch (AuthException e) {
 				BeLink.LOGGER.warn("BeLink login failed at stage {}: {}", e.getStage(), e.getMessage());
 				minecraft.execute(() -> {
+					restoreRegisteredAccountIfNeeded();
+					syncAccountRows();
 					setStatus(e.getMessage(), true);
 					busy = false;
 					relayout();
@@ -317,6 +429,8 @@ public final class BeLinkScreen extends Screen {
 			} catch (RuntimeException e) {
 				BeLink.LOGGER.warn("BeLink login failed unexpectedly: {}", e.getMessage());
 				minecraft.execute(() -> {
+					restoreRegisteredAccountIfNeeded();
+					syncAccountRows();
 					setStatus("Login failed unexpectedly. See the game log for details, then try again.", true);
 					busy = false;
 					relayout();
@@ -326,14 +440,36 @@ public final class BeLinkScreen extends Screen {
 		});
 	}
 
+	/**
+	 * After a failed/cancelled "add account" attempt the service may be
+	 * pointing at a fresh, unregistered cache; fall back to the stored
+	 * active account so the menu doesn't look signed out.
+	 */
+	private void restoreRegisteredAccountIfNeeded() {
+		var store = BeLinkClient.get().getAccountStore();
+		var auth = BeLinkClient.get().getAuthService();
+		if (!store.isRegistered(auth.getCache())) {
+			auth.setCache(store.activeOrNewTokens());
+		}
+	}
+
 	private void onLogoutPressed() {
 		if (busy) {
 			return;
 		}
-		BeLinkClient.get().getAuthService().logout();
-		deviceCode = null;
-		setStatus("Signed out. Click Login to sign in again.", false);
-		relayout();
+		String removed = BeLinkClient.get().getAuthService().logout();
+		showAccounts = false;
+		syncAccountRows();
+		if (BeLinkClient.get().getAuthService().isSignedIn()) {
+			String name = BeLinkClient.get().getAuthService().displayName();
+			setStatus(name.isBlank()
+				? "Account removed. Signed in to another account."
+				: "Account removed. Signed in as " + name + ".", false);
+		} else {
+			setStatus(removed.isBlank()
+				? "Signed out. Click Login to sign in again."
+				: "Signed out (" + removed + "). Click Login to sign in again.", false);
+		}
 	}
 
 	private void onCopyPressed() {
@@ -366,6 +502,15 @@ public final class BeLinkScreen extends Screen {
 			copyButton.active = deviceCode != null;
 			copyButton.setVisible(deviceCode != null);
 		}
+		if (switchButton != null) {
+			switchButton.active = !busy;
+		}
+		if (addAccountButton != null) {
+			addAccountButton.active = !busy;
+		}
+		for (OreButton row : accountRows) {
+			row.active = !busy;
+		}
 		boolean editable = !busy;
 		if (clientIdField != null) {
 			clientIdField.setEditable(editable);
@@ -392,10 +537,13 @@ public final class BeLinkScreen extends Screen {
 	@Override
 	public void extractBackground(GuiGraphicsExtractor graphics) {
 		super.extractBackground(graphics);
-		// Ore-style modal panel behind everything on this screen.
+		// Ore-style modal panel (as on Bedrock's sign-in screens): dark body
+		// with a lighter header strip across the top, separated by a rule.
 		OreButton.fillRounded(graphics, panelX, panelY, panelWidth, panelBottom - panelY, 10, PANEL_BG);
-		if (panelWidth > 24) {
-			graphics.fill(panelX + 10, panelY + 1, panelX + panelWidth - 10, panelY + 2, PANEL_EDGE);
+		if (panelWidth > 24 && panelBottom - panelY > HEADER_HEIGHT) {
+			OreButton.fillRounded(graphics, panelX, panelY, panelWidth, HEADER_HEIGHT, 10, HEADER_BG);
+			graphics.fill(panelX, panelY + HEADER_HEIGHT - 10, panelX + panelWidth, panelY + HEADER_HEIGHT, HEADER_BG);
+			graphics.fill(panelX + 1, panelY + HEADER_HEIGHT, panelX + panelWidth - 1, panelY + HEADER_HEIGHT + 1, HEADER_RULE);
 		}
 	}
 
@@ -405,9 +553,9 @@ public final class BeLinkScreen extends Screen {
 
 		int centerX = width / 2;
 
-		// Header: logo + wordmark, centred as a group.
+		// Header strip: logo + wordmark, centred as a group.
 		String wordmark = "BeLink";
-		int logoSize = 34;
+		int logoSize = 24;
 		int groupWidth = logoSize + 8 + font.width(wordmark);
 		int headerX = centerX - groupWidth / 2;
 		graphics.blit(GuiPipeline.TEXTURED, LOGO_ID, headerX, headerY, 0.0f, 0.0f, logoSize, logoSize, 256, 256);
