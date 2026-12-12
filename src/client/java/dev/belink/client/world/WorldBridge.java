@@ -61,7 +61,9 @@ import org.cloudburstmc.math.vector.Vector3f;
 import org.cloudburstmc.protocol.bedrock.data.ClientPlayMode;
 import org.cloudburstmc.protocol.bedrock.data.InputInteractionModel;
 import org.cloudburstmc.protocol.bedrock.data.InputMode;
+import org.cloudburstmc.math.vector.Vector3i;
 import org.cloudburstmc.protocol.bedrock.packet.LevelChunkPacket;
+import org.cloudburstmc.protocol.bedrock.packet.NetworkChunkPublisherUpdatePacket;
 import org.cloudburstmc.protocol.bedrock.packet.PlayerAuthInputPacket;
 import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket;
 import org.jspecify.annotations.Nullable;
@@ -103,6 +105,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private final java.util.concurrent.atomic.AtomicInteger builtChunkLogs = new java.util.concurrent.atomic.AtomicInteger();
 	private final java.util.concurrent.atomic.AtomicInteger installedChunkLogs = new java.util.concurrent.atomic.AtomicInteger();
 	private final java.util.concurrent.atomic.AtomicBoolean loggedFirstDecoded = new java.util.concurrent.atomic.AtomicBoolean();
+	private volatile boolean loggedMovementSent;
 
 	private BedrockConnectionManager manager;
 
@@ -383,9 +386,12 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 				}
 			}
 
-			// PauseScreen looks up the dialog registry (tolerates empty).
+			// PauseScreen looks up the dialog registry + pause_screen_additions tag.
 			MappedRegistry<net.minecraft.server.dialog.Dialog> dialogs =
 				new MappedRegistry<>(Registries.DIALOG, com.mojang.serialization.Lifecycle.stable());
+			dialogs.bindTags(java.util.Map.of(
+				net.minecraft.tags.DialogTags.PAUSE_SCREEN_ADDITIONS, java.util.List.of(),
+				net.minecraft.tags.DialogTags.QUICK_ACTIONS, java.util.List.of()));
 
 			java.util.Map<ResourceKey<? extends Registry<?>>, Registry<?>> fallbacks = java.util.Map.of(
 				Registries.BIOME, biomes,
@@ -565,6 +571,17 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		BedrockConnectionManager mgr = manager;
 		if (mgr != null) {
 			mgr.sendPacket(packet);
+			// Modern Bedrock servers stream chunks around the client's
+			// chunk-publisher position; without this update many servers
+			// never send LevelChunkPackets at all.
+			NetworkChunkPublisherUpdatePacket publisher = new NetworkChunkPublisherUpdatePacket();
+			publisher.setPosition(Vector3i.from(p.blockPosition().getX(), p.blockPosition().getY(), p.blockPosition().getZ()));
+			publisher.setRadius(8);
+			mgr.sendPacket(publisher);
+			if (!loggedMovementSent) {
+				loggedMovementSent = true;
+				BeLink.LOGGER.info("Sending PlayerAuthInput + NetworkChunkPublisherUpdate to Bedrock server");
+			}
 		}
 	}
 

@@ -94,6 +94,7 @@ public final class BedrockConnectionManager {
 	private volatile int dimensionId = -1;
 	private volatile int chunkRadius = -1;
 	private final AtomicLong packetsReceived = new AtomicLong();
+	private final AtomicLong levelChunksReceived = new AtomicLong();
 
 	private volatile BedrockSession session;
 	private NioEventLoopGroup eventLoopGroup;
@@ -532,6 +533,10 @@ public final class BedrockConnectionManager {
 
 		@Override
 		public PacketSignal handle(LevelChunkPacket packet) {
+			long n = levelChunksReceived.incrementAndGet();
+			if (n <= 3 || n % 50 == 0) {
+				BeLink.LOGGER.info("LevelChunkPacket received ({}, {}) #{}", packet.getChunkX(), packet.getChunkZ(), n);
+			}
 			Listener l = listener;
 			if (l != null) {
 				try {
