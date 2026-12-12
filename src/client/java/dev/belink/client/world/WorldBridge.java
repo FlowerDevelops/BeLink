@@ -248,6 +248,11 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private boolean interactionWarned;
 	private boolean attackWarned;
 
+	/** Bedrock runtime entity id of the local player (0 before StartGame). */
+	public long getRuntimeEntityId() {
+		return runtimeEntityId;
+	}
+
 	public void register(BedrockConnectionManager manager) {
 		this.manager = manager;
 		manager.setListener(this);

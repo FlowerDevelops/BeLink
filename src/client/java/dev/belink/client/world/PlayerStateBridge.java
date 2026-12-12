@@ -15,6 +15,9 @@ import org.cloudburstmc.protocol.bedrock.data.AbilityLayer;
 import org.cloudburstmc.protocol.bedrock.data.AttributeData;
 import org.cloudburstmc.protocol.bedrock.data.PlayerPermission;
 import org.cloudburstmc.protocol.bedrock.data.command.CommandPermission;
+import org.cloudburstmc.math.vector.Vector3i;
+import org.cloudburstmc.protocol.bedrock.data.PlayerActionType;
+import org.cloudburstmc.protocol.bedrock.packet.PlayerActionPacket;
 import org.cloudburstmc.protocol.bedrock.packet.RespawnPacket;
 import org.cloudburstmc.protocol.bedrock.packet.TextPacket;
 import org.cloudburstmc.protocol.bedrock.packet.UpdateAbilitiesPacket;
@@ -57,6 +60,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class PlayerStateBridge implements BedrockConnectionManager.Listener {
 	private final BedrockConnectionManager manager;
+	private final java.util.function.Supplier<Long> runtimeIdSupplier;
 
 	/** Warn-once keys for apply failures and unknown attribute names. */
 	private final Set<String> warnedOnce = ConcurrentHashMap.newKeySet();
@@ -87,7 +91,12 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 	}
 
 	public PlayerStateBridge(BedrockConnectionManager manager) {
+		this(manager, () -> 0L);
+	}
+
+	public PlayerStateBridge(BedrockConnectionManager manager, java.util.function.Supplier<Long> runtimeIdSupplier) {
 		this.manager = manager;
+		this.runtimeIdSupplier = runtimeIdSupplier != null ? runtimeIdSupplier : () -> 0L;
 		// Retry hook: if a respawn request was lost (or health-0 arrived via
 		// a path that missed the latch), re-send periodically while dead so
 		// the player can never wedge on the death screen.
@@ -570,8 +579,32 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 		// our fake listener never does, so close it here or the player
 		// stays stuck on it (input blocked) after a successful respawn.
 		closeDeathScreen(mc);
+		sendRespawnComplete();
 		BeLink.LOGGER.info("Bedrock respawn ready (position {} {} {} applied via MovePlayer RESPAWN) wasDead={} (runtimeEntityId={})",
 			x, y, z, wasDead, runtimeEntityId);
+	}
+
+	/**
+	 * Completes the server respawn handshake: retail clients answer
+	 * SERVER_READY (and the following MovePlayer RESPAWN) with a
+	 * PlayerActionPacket(RESPAWN); until then servers keep the player in
+	 * the not-alive/not-spawned state and ignore movement, block actions,
+	 * drops and commands.
+	 */
+	private void sendRespawnComplete() {
+		try {
+			PlayerActionPacket packet = new PlayerActionPacket();
+			packet.setAction(PlayerActionType.RESPAWN);
+			packet.setRuntimeEntityId(runtimeIdSupplier.get());
+			packet.setBlockPosition(Vector3i.ZERO);
+			packet.setResultPosition(Vector3i.ZERO);
+			packet.setFace(0);
+			if (manager != null) {
+				manager.sendPacket(packet);
+			}
+		} catch (RuntimeException e) {
+			warnOnce("respawn-complete", e);
+		}
 	}
 
 	/**

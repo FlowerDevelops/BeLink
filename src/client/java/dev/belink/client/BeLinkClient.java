@@ -51,11 +51,12 @@ public final class BeLinkClient implements ClientModInitializer {
 		this.authService = new AuthService(accountStore,
 			new MicrosoftAuthClient(), new XboxLiveAuthClient(), new BedrockAuthClient());
 		this.connectionManager = new BedrockConnectionManager();
-		new WorldBridge().register(connectionManager);
+		WorldBridge worldBridge = new WorldBridge();
+		worldBridge.register(connectionManager);
 		new EntityBridge().register(connectionManager);
 		new DroppedItemBridge().register(connectionManager);
 		new CommandsBridge().register(connectionManager);
-		connectionManager.addListener(new PlayerStateBridge(connectionManager));
+		connectionManager.addListener(new PlayerStateBridge(connectionManager, worldBridge::getRuntimeEntityId));
 		BeLink.LOGGER.info("BeLink initialized ({} account(s) saved, CloudburstMC protocol available: {}, latest codec protocol {}).",
 			accountStore.getAccounts().size(),
 			BedrockProtocolInfo.isAvailable(), BedrockProtocolInfo.isAvailable() ? BedrockProtocolInfo.latestProtocolVersion() : -1);
