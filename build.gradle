@@ -42,21 +42,28 @@ dependencies {
 	implementation "org.cloudburstmc.protocol:bedrock-connection:${project.cloudburst_version}"
 
 	// Jar-in-jar: bundle the Cloudburst artifacts (and the transitives that
-	// Minecraft does not already provide, e.g. Netty / SLF4J) inside the mod
-	// jar so the finished mod is a single self-contained file.
-	// Netty and SLF4J are omitted here on purpose: Minecraft ships them.
+	// Minecraft does not already provide) inside the mod jar so the finished
+	// mod is a single self-contained file.
+	//
+	// Deliberately NOT bundled:
+	// - io.netty (except haproxy, below) and SLF4J: Minecraft ships them.
+	// - org.cloudburstmc.fastutil split modules (long/int/object maps): these
+	//   are slices of upstream fastutil under it.unimi.dsi.fastutil.*, and the
+	//   published 8.5.15 copies shadow Minecraft 26.4's fastutil 8.5.19,
+	//   crashing in DataFixers ("Int2ObjectMap.entry" NoSuchMethodError).
+	//   Minecraft's full fastutil jar is a superset, so Cloudburst code uses
+	//   that at runtime instead. (Compile classpath still gets them
+	//   transitively from bedrock-codec/common.)
 	include "org.cloudburstmc.protocol:bedrock-connection:${project.cloudburst_version}"
 	include "org.cloudburstmc.protocol:bedrock-codec:${project.cloudburst_version}"
 	include "org.cloudburstmc.protocol:common:${project.cloudburst_version}"
 	include "org.cloudburstmc.netty:netty-transport-raknet:1.1.0.CR4-SNAPSHOT"
 	include "org.cloudburstmc.netty:netty-transport-common:1.1.0.CR4-SNAPSHOT"
+	include "io.netty:netty-codec-haproxy:4.2.19.Final"
 	include "org.cloudburstmc:nbt:3.1.0.Final"
-	include "org.cloudburstmc.fastutil.commons:long-common:8.5.15"
-	include "org.cloudburstmc.fastutil.maps:long-object-maps:8.5.15"
-	include "org.cloudburstmc.fastutil.maps:int-object-maps:8.5.15"
-	include "org.cloudburstmc.fastutil.maps:object-int-maps:8.5.15"
 	include "org.cloudburstmc.math:immutable:2.0-SNAPSHOT"
 	include "com.nukkitx:natives:1.0.3"
+	include "com.fasterxml.jackson.core:jackson-annotations:2.18.0"
 	include "io.airlift:aircompressor:2.0.3"
 	include "org.bitbucket.b_c:jose4j:0.9.6"
 	include "net.jodah:expiringmap:0.5.10"

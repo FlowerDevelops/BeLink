@@ -29,14 +29,15 @@ against <https://fabricmc.net/develop> for 26.4: Loader 0.20.1, Fabric API
 
 ```bash
 export JAVA_HOME=/path/to/jdk-25   # any JDK 25
-./gradlew build        # builds build/libs/belink-0.1.1.jar
+./gradlew build        # builds build/libs/belink-0.1.2.jar
 ./gradlew test         # unit tests for the auth/config logic
 ./gradlew runClient    # launches a dev client
 ```
 
 The finished mod jar is self-contained: the CloudburstMC artifacts are bundled
 jar-in-jar (`META-INF/jars/…`, listed in `fabric.mod.json`), except for the
-libraries Minecraft already ships (Netty, SLF4J).
+libraries Minecraft already ships (Netty, SLF4J, and fastutil — Cloudburst's
+split fastutil modules must not shadow Minecraft's newer full fastutil jar).
 
 ## Setting up the Azure app (one time)
 
