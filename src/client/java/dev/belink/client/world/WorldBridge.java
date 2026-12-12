@@ -106,6 +106,9 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private final java.util.concurrent.atomic.AtomicInteger installedChunkLogs = new java.util.concurrent.atomic.AtomicInteger();
 	private final java.util.concurrent.atomic.AtomicBoolean loggedFirstDecoded = new java.util.concurrent.atomic.AtomicBoolean();
 	private volatile boolean loggedMovementSent;
+	private int lastPublisherChunkX = Integer.MIN_VALUE;
+	private int lastPublisherChunkZ = Integer.MIN_VALUE;
+	private int lastPublisherRadius = -1;
 
 	private BedrockConnectionManager manager;
 
@@ -392,6 +395,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			dialogs.bindTags(java.util.Map.of(
 				net.minecraft.tags.DialogTags.PAUSE_SCREEN_ADDITIONS, java.util.List.of(),
 				net.minecraft.tags.DialogTags.QUICK_ACTIONS, java.util.List.of()));
+			dialogs.freeze();
 
 			java.util.Map<ResourceKey<? extends Registry<?>>, Registry<?>> fallbacks = java.util.Map.of(
 				Registries.BIOME, biomes,
@@ -573,11 +577,20 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			mgr.sendPacket(packet);
 			// Modern Bedrock servers stream chunks around the client's
 			// chunk-publisher position; without this update many servers
-			// never send LevelChunkPackets at all.
-			NetworkChunkPublisherUpdatePacket publisher = new NetworkChunkPublisherUpdatePacket();
-			publisher.setPosition(Vector3i.from(p.blockPosition().getX(), p.blockPosition().getY(), p.blockPosition().getZ()));
-			publisher.setRadius(8);
-			mgr.sendPacket(publisher);
+			// never send LevelChunkPackets at all. Send only on chunk change
+			// (like the vanilla client), at the server-granted radius.
+			int pubChunkX = p.blockPosition().getX() >> 4;
+			int pubChunkZ = p.blockPosition().getZ() >> 4;
+			int pubRadius = mgr.getChunkRadius() > 0 ? mgr.getChunkRadius() : 8;
+			if (pubChunkX != lastPublisherChunkX || pubChunkZ != lastPublisherChunkZ || pubRadius != lastPublisherRadius) {
+				lastPublisherChunkX = pubChunkX;
+				lastPublisherChunkZ = pubChunkZ;
+				lastPublisherRadius = pubRadius;
+				NetworkChunkPublisherUpdatePacket publisher = new NetworkChunkPublisherUpdatePacket();
+				publisher.setPosition(Vector3i.from(p.blockPosition().getX(), p.blockPosition().getY(), p.blockPosition().getZ()));
+				publisher.setRadius(pubRadius);
+				mgr.sendPacket(publisher);
+			}
 			if (!loggedMovementSent) {
 				loggedMovementSent = true;
 				BeLink.LOGGER.info("Sending PlayerAuthInput + NetworkChunkPublisherUpdate to Bedrock server");

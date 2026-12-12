@@ -3,6 +3,7 @@ package dev.belink.net;
 import org.cloudburstmc.protocol.bedrock.codec.BedrockCodec;
 import org.cloudburstmc.protocol.bedrock.codec.v2259.Bedrock_v2259;
 import org.cloudburstmc.protocol.bedrock.packet.LoginPacket;
+import org.cloudburstmc.protocol.bedrock.packet.NetworkChunkPublisherUpdatePacket;
 
 /**
  * The embedded CloudburstMC Protocol library, as bundled (jar-in-jar) with
@@ -24,6 +25,7 @@ public final class BedrockProtocolInfo {
 		/** Latest codec with the full-envelope (Certificate + Token) login serializer swapped in. */
 		private static final BedrockCodec LOGIN_CODEC = LATEST_CODEC.toBuilder()
 			.updateSerializer(LoginPacket.class, LoginSerializerFull.INSTANCE)
+			.updateSerializer(NetworkChunkPublisherUpdatePacket.class, ChunkPublisherSerializer.INSTANCE)
 			.build();
 	}
 
