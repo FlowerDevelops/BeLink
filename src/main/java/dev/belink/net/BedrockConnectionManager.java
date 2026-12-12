@@ -496,6 +496,15 @@ public final class BedrockConnectionManager {
 					.addAll(palette.toBlockDefinitions(hashed))
 					.build();
 				boundSession.getPeer().getCodecHelper().setBlockDefinitions(registry);
+				// The codec NPEs on a null item registry (but tolerates missing
+				// entries). Install an empty fallback now; the server's real item
+				// registry arrives via ItemComponentPacket and replaces it when
+				// that packet decodes. (On big servers the packet currently trips
+				// the codec's built-in 1536-element array limit and is dropped.)
+				if (boundSession.getPeer().getCodecHelper().getItemDefinitions() == null) {
+					boundSession.getPeer().getCodecHelper().setItemDefinitions(
+						SimpleDefinitionRegistry.<ItemDefinition>builder().build());
+				}
 				BeLink.LOGGER.info("Installed {} block definitions (hashed={})", palette.size(), hashed);
 			} catch (RuntimeException e) {
 				BeLink.LOGGER.warn("Could not install block definitions: {}", e.getMessage());

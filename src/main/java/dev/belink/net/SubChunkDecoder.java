@@ -39,8 +39,12 @@ public final class SubChunkDecoder {
 	}
 
 	public static DecodedChunk decode(LevelChunkPacket packet) {
-		ByteBuf data = packet.getData();
-		int count = packet.getSubChunksLength();
+		return decode(packet.getData(), packet.getChunkX(), packet.getChunkZ(),
+			packet.getDimension(), packet.getSubChunksLength());
+	}
+
+	/** Decodes from a raw payload buffer (e.g. a buffered copy replayed after world creation). */
+	public static DecodedChunk decode(ByteBuf data, int chunkX, int chunkZ, int dimension, int count) {
 		java.util.List<DecodedSubChunk> subChunks = new java.util.ArrayList<>(Math.max(0, count));
 		int[] previousLayer = null;
 		for (int i = 0; i < count; i++) {
@@ -52,10 +56,10 @@ public final class SubChunkDecoder {
 				sectionY = data.readByte();
 			} else if (version == 8) {
 				layerCount = 1;
-				sectionY = minSectionY(packet.getDimension()) + i;
+				sectionY = minSectionY(dimension) + i;
 			} else {
 				throw new IllegalArgumentException("Unsupported subchunk version " + version + " (chunk "
-					+ packet.getChunkX() + "," + packet.getChunkZ() + ")");
+					+ chunkX + "," + chunkZ + ")");
 			}
 			java.util.List<int[]> layers = new java.util.ArrayList<>(layerCount);
 			for (int layer = 0; layer < layerCount; layer++) {
@@ -73,7 +77,7 @@ public final class SubChunkDecoder {
 			}
 			subChunks.add(new DecodedSubChunk(sectionY, java.util.List.copyOf(layers)));
 		}
-		return new DecodedChunk(packet.getChunkX(), packet.getChunkZ(), packet.getDimension(),
+		return new DecodedChunk(chunkX, chunkZ, dimension,
 			java.util.List.copyOf(subChunks));
 	}
 

@@ -19,7 +19,11 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.RegistrationInfo;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.Packet;
@@ -38,6 +42,11 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeGenerationSettings;
+import net.minecraft.world.level.biome.BiomeSpecialEffects;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.flag.FeatureFlags;
@@ -77,6 +86,12 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private volatile ClientPacketListener listener;
 	private long authTick;
 
+	/** Chunks received between StartGame and level creation (render thread), replayed by createWorld. */
+	private final java.util.Queue<PendingChunk> pendingChunks = new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+	private record PendingChunk(int x, int z, int dimension, int subChunksLength, byte[] data) {
+	}
+
 	private BedrockConnectionManager manager;
 
 	public void register(BedrockConnectionManager manager) {
@@ -114,19 +129,31 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	public void onLevelChunk(LevelChunkPacket packet) {
 		ClientLevel level = ownedLevel;
 		if (level == null) {
+			// StartGame and the first chunk blast race the render thread
+			// creating the level; buffer (copying the payload bytes) and
+			// replay once the level exists instead of dropping chunks.
+			if (pendingChunks.size() < 1024) {
+				io.netty.buffer.ByteBuf buf = packet.getData();
+				byte[] copy = new byte[buf.readableBytes()];
+				buf.getBytes(buf.readerIndex(), copy);
+				pendingChunks.add(new PendingChunk(packet.getChunkX(), packet.getChunkZ(),
+					packet.getDimension(), packet.getSubChunksLength(), copy));
+			}
 			return;
 		}
-		SubChunkDecoder.DecodedChunk decoded;
+		processLevelChunk(level, packet.getChunkX(), packet.getChunkZ(),
+			() -> SubChunkDecoder.decode(packet));
+	}
+
+	private void processLevelChunk(ClientLevel level, int x, int z,
+		java.util.function.Supplier<SubChunkDecoder.DecodedChunk> supplier) {
 		LevelChunk tempChunk;
 		try {
-			decoded = SubChunkDecoder.decode(packet);
-			tempChunk = buildChunk(level, decoded);
+			tempChunk = buildChunk(level, supplier.get());
 		} catch (RuntimeException e) {
-			BeLink.LOGGER.warn("Could not decode Bedrock chunk {} {}: {}", packet.getChunkX(), packet.getChunkZ(), e.getMessage());
+			BeLink.LOGGER.warn("Could not decode Bedrock chunk {} {}: {}", x, z, e.getMessage());
 			return;
 		}
-		int x = packet.getChunkX();
-		int z = packet.getChunkZ();
 		Minecraft mc = Minecraft.getInstance();
 		mc.execute(() -> installChunk(level, tempChunk, x, z));
 	}
@@ -161,7 +188,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		// registry (those are server-synced datapack registries), so supply
 		// the vanilla dimension types directly.
 		Holder<DimensionType> dimensionType = vanillaDimensionType(dimensionId);
-		var registries = net.minecraft.client.multiplayer.ClientRegistryLayer.createRegistryAccess().compositeAccess();
+		var registries = bridgeRegistryAccess();
 
 		DiscardConnection connection = new DiscardConnection();
 		var cookie = new CommonListenerCookie(
@@ -206,6 +233,20 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		this.player = newPlayer;
 		this.authTick = 0;
 
+		// Replay chunks that arrived before the level existed.
+		PendingChunk pending;
+		int replayed = 0;
+		while ((pending = pendingChunks.poll()) != null) {
+			PendingChunk chunk = pending;
+			processLevelChunk(newLevel, chunk.x(), chunk.z(), () -> SubChunkDecoder.decode(
+				io.netty.buffer.Unpooled.wrappedBuffer(chunk.data()),
+				chunk.x(), chunk.z(), chunk.dimension(), chunk.subChunksLength()));
+			replayed++;
+		}
+		if (replayed > 0) {
+			BeLink.LOGGER.info("Replayed {} chunks received before world creation", replayed);
+		}
+
 		// Leave the BeLink menu and show the world as chunks stream in.
 		mc.gui.setScreen(null);
 		BeLink.LOGGER.info("Created Java world for Bedrock session (dimension {}, {} palette blocks)",
@@ -213,33 +254,114 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	}
 
 	private static Holder<DimensionType> vanillaDimensionType(int dimensionId) {
+		return Holder.direct(vanillaDimensionTypeInstance(dimensionId));
+	}
+
+	private static DimensionType vanillaDimensionTypeInstance(int dimensionId) {
 		Holder<net.minecraft.world.level.block.Block> fire =
 			BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.FIRE);
 		net.minecraft.core.HolderSet<net.minecraft.world.level.block.Block> infiniburn =
 			net.minecraft.core.HolderSet.direct(fire);
 		return switch (dimensionId) {
-			case 1 -> Holder.direct(new DimensionType(
+			case 1 -> new DimensionType(
 				true, false, true, false, 8.0, 0, 256, 256, infiniburn, 0.0f,
 				new DimensionType.MonsterSettings(
 					net.minecraft.util.valueproviders.UniformInt.of(7, 7), 0),
 				DimensionType.Skybox.NONE, net.minecraft.world.level.CardinalLighting.Type.NETHER,
 				net.minecraft.world.attribute.EnvironmentAttributeMap.EMPTY,
-				net.minecraft.core.HolderSet.empty(), java.util.Optional.empty()));
-			case 2 -> Holder.direct(new DimensionType(
+				net.minecraft.core.HolderSet.empty(), java.util.Optional.empty());
+			case 2 -> new DimensionType(
 				true, false, false, true, 1.0, 0, 256, 256, infiniburn, 0.0f,
 				new DimensionType.MonsterSettings(
 					net.minecraft.util.valueproviders.UniformInt.of(0, 7), 0),
 				DimensionType.Skybox.END, net.minecraft.world.level.CardinalLighting.Type.DEFAULT,
 				net.minecraft.world.attribute.EnvironmentAttributeMap.EMPTY,
-				net.minecraft.core.HolderSet.empty(), java.util.Optional.empty()));
-			default -> Holder.direct(new DimensionType(
+				net.minecraft.core.HolderSet.empty(), java.util.Optional.empty());
+			default -> new DimensionType(
 				false, true, false, false, 1.0, -64, 384, 384, infiniburn, 0.0f,
 				new DimensionType.MonsterSettings(
 					net.minecraft.util.valueproviders.UniformInt.of(0, 7), 0),
 				DimensionType.Skybox.OVERWORLD, net.minecraft.world.level.CardinalLighting.Type.DEFAULT,
 				net.minecraft.world.attribute.EnvironmentAttributeMap.EMPTY,
-				net.minecraft.core.HolderSet.empty(), java.util.Optional.empty()));
+				net.minecraft.core.HolderSet.empty(), java.util.Optional.empty());
 		};
+	}
+
+	private static volatile RegistryAccess.Frozen bridgeRegistriesCache;
+
+	/**
+	 * Registry access for the fake listener/level: the client's composite
+	 * access plus fallback {@code minecraft:dimension_type} and
+	 * {@code minecraft:worldgen/biome} registries. Those two are
+	 * server-synced datapack registries that don't exist client-side before
+	 * a Java login, but {@code ClientLevel}/{@code PalettedContainerFactory}
+	 * look them up unconditionally (dimension type for the level, the plains
+	 * biome as the chunk default).
+	 */
+	private static RegistryAccess.Frozen bridgeRegistryAccess() {
+		RegistryAccess.Frozen cached = bridgeRegistriesCache;
+		if (cached != null) {
+			return cached;
+		}
+		synchronized (WorldBridge.class) {
+			if (bridgeRegistriesCache != null) {
+				return bridgeRegistriesCache;
+			}
+			RegistryAccess.Frozen base =
+				net.minecraft.client.multiplayer.ClientRegistryLayer.createRegistryAccess().compositeAccess();
+
+			MappedRegistry<Biome> biomes = new MappedRegistry<>(Registries.BIOME, com.mojang.serialization.Lifecycle.stable());
+			biomes.register(Biomes.PLAINS, plainsBiome(), RegistrationInfo.BUILT_IN);
+
+			MappedRegistry<DimensionType> dimTypes =
+				new MappedRegistry<>(Registries.DIMENSION_TYPE, com.mojang.serialization.Lifecycle.stable());
+			dimTypes.register(BuiltinDimensionTypes.OVERWORLD, vanillaDimensionTypeInstance(0), RegistrationInfo.BUILT_IN);
+			dimTypes.register(BuiltinDimensionTypes.NETHER, vanillaDimensionTypeInstance(1), RegistrationInfo.BUILT_IN);
+			dimTypes.register(BuiltinDimensionTypes.END, vanillaDimensionTypeInstance(2), RegistrationInfo.BUILT_IN);
+
+			RegistryAccess.Frozen frozen = new RegistryAccess.Frozen() {
+				@Override
+				@SuppressWarnings("unchecked")
+				public <E> java.util.Optional<Registry<E>> lookup(
+					ResourceKey<? extends Registry<? extends E>> key) {
+					if (key.equals(Registries.BIOME)) {
+						return java.util.Optional.of((Registry<E>) biomes);
+					}
+					if (key.equals(Registries.DIMENSION_TYPE)) {
+						return java.util.Optional.of((Registry<E>) dimTypes);
+					}
+					return base.lookup(key);
+				}
+
+				@Override
+				public java.util.stream.Stream<RegistryAccess.RegistryEntry<?>> registries() {
+					return base.registries();
+				}
+			};
+			bridgeRegistriesCache = frozen;
+			return frozen;
+		}
+	}
+
+	/** A vanilla-plains biome for the fallback biome registry. {@code Biome}'s constructors are private, hence reflection. */
+	private static Biome plainsBiome() {
+		try {
+			Class<?> climateClass = Class.forName("net.minecraft.world.level.biome.Biome$ClimateSettings");
+			var climateCtor = climateClass.getDeclaredConstructor(
+				boolean.class, float.class, Biome.TemperatureModifier.class, float.class);
+			climateCtor.setAccessible(true);
+			Object climate = climateCtor.newInstance(true, 0.8f, Biome.TemperatureModifier.NONE, 0.4f);
+			var biomeCtor = Biome.class.getDeclaredConstructor(
+				climateClass, net.minecraft.world.attribute.EnvironmentAttributeMap.class,
+				BiomeSpecialEffects.class, BiomeGenerationSettings.class);
+			biomeCtor.setAccessible(true);
+			BiomeSpecialEffects effects = new BiomeSpecialEffects.Builder().waterColor(0x3F76E4).build();
+			return biomeCtor.newInstance(
+				climate, net.minecraft.world.attribute.EnvironmentAttributeMap.EMPTY,
+				effects, BiomeGenerationSettings.EMPTY);
+		} catch (ReflectiveOperationException e) {
+			throw new IllegalStateException("Could not construct fallback plains biome", e);
+		}
 	}
 
 	private void installChunk(ClientLevel level, LevelChunk tempChunk, int x, int z) {
@@ -353,6 +475,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	// --- Teardown -------------------------------------------------------------------
 
 	private void teardownLevelOnly() {
+		pendingChunks.clear();
 		ClientLevel old = ownedLevel;
 		ownedLevel = null;
 		player = null;
