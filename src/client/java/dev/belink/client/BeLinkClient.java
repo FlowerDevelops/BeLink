@@ -16,6 +16,7 @@ import dev.belink.net.BedrockProtocolInfo;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.fabric.api.client.screen.v1.Screens;
+import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen;
 import net.minecraft.network.chat.Component;
@@ -46,10 +47,37 @@ public final class BeLinkClient implements ClientModInitializer {
 			accountStore.getAccounts().size(),
 			BedrockProtocolInfo.isAvailable(), BedrockProtocolInfo.isAvailable() ? BedrockProtocolInfo.latestProtocolVersion() : -1);
 
-		// A "BeLink" button on the title screen and on the multiplayer screen,
-		// bottom-left, clear of the vanilla buttons.
+		// A "BeLink" button on the title screen (as the next full-width row
+		// of the vanilla menu column, under Options/Quit) and on the
+		// multiplayer screen (bottom-left, clear of its footer buttons).
 		ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) -> {
-			if (screen instanceof TitleScreen || screen instanceof JoinMultiplayerScreen) {
+			if (screen instanceof TitleScreen) {
+				int centerX = scaledWidth / 2;
+				// Lowest widget belonging to the centred menu column
+				// (200px buttons start at centerX-100, split-row buttons
+				// are 98px at centerX-100 / centerX+2).
+				int columnBottom = -1;
+				for (AbstractWidget widget : Screens.getWidgets(screen)) {
+					if (widget.getWidth() >= 98
+						&& widget.getX() >= centerX - 100 && widget.getX() <= centerX + 2
+						&& widget.getY() > scaledHeight / 4) {
+						columnBottom = Math.max(columnBottom, widget.getY());
+					}
+				}
+				int y = columnBottom >= 0 ? columnBottom + 24 : scaledHeight / 4 + 48 + 4 * 24;
+				OreButton button;
+				if (y + 20 <= scaledHeight - 28) {
+					button = new OreButton(centerX - 100, y, 200, 20,
+						Component.literal("BeLink"), OreButton.Variant.PRIMARY,
+						() -> client.setScreenAndShow(new BeLinkScreen(screen)));
+				} else {
+					// Very small GUI: fall back to the bottom-left corner.
+					button = new OreButton(8, scaledHeight - 24, 80, 20,
+						Component.literal("BeLink"), OreButton.Variant.PRIMARY,
+						() -> client.setScreenAndShow(new BeLinkScreen(screen)));
+				}
+				Screens.getWidgets(screen).add(button);
+			} else if (screen instanceof JoinMultiplayerScreen) {
 				OreButton button = new OreButton(8, scaledHeight - 24, 80, 20,
 					Component.literal("BeLink"), OreButton.Variant.PRIMARY,
 					() -> client.setScreenAndShow(new BeLinkScreen(screen)));

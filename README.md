@@ -29,7 +29,7 @@ against <https://fabricmc.net/develop> for 26.4: Loader 0.20.1, Fabric API
 
 ```bash
 export JAVA_HOME=/path/to/jdk-25   # any JDK 25
-./gradlew build        # builds build/libs/belink-0.3.2.jar
+./gradlew build        # builds build/libs/belink-0.3.3.jar
 ./gradlew test         # unit tests for the auth/config logic
 ./gradlew runClient    # launches a dev client
 ```
@@ -72,8 +72,9 @@ BeLink signs you in with Microsoft's OAuth2 **device code flow** as a
 
 ## Using BeLink
 
-1. Launch Minecraft with BeLink installed. Click **BeLink** (bottom-left) on
-   the title screen or on the multiplayer screen.
+1. Launch Minecraft with BeLink installed. Click **BeLink** in the title
+   screen's menu column (under Options/Quit), or bottom-left on the
+   multiplayer screen.
 2. Click **Login** — that's normally all you need to do. This build ships
    with a default client ID (see `BeLinkConfig.DEFAULT_CLIENT_ID`), so the
    menu is pre-filled and ready to go.
