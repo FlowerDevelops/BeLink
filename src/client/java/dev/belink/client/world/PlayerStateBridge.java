@@ -503,11 +503,11 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 			return;
 		}
 		boolean wasDead = player.getHealth() <= 0.0F || player.isDeadOrDying();
-		// RespawnPacket positions are feet positions (no eye offset), like
-		// StartGame; the server already teleported its player there.
-		if (hasPosition) {
-			player.teleportTo(x, y, z);
-		}
+		// Position is intentionally NOT applied here: the following
+		// MovePlayerPacket (mode RESPAWN) carries the authoritative target
+		// and WorldBridge applies it with the wire eye-offset conversion
+		// plus the HANDLE_TELEPORT acknowledgement the server waits for.
+		// Teleporting here as well would fight that path.
 		player.setDeltaMovement(Vec3.ZERO);
 		player.fallDistance = 0;
 		player.setSprinting(false);
@@ -523,7 +523,7 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 		}
 		player.resetPos();
 		respawnRequested = false;
-		BeLink.LOGGER.info("Bedrock respawn ready: teleported to ({}, {}, {}) wasDead={} (runtimeEntityId={})",
+		BeLink.LOGGER.info("Bedrock respawn ready (position {} {} {} applied via MovePlayer RESPAWN) wasDead={} (runtimeEntityId={})",
 			x, y, z, wasDead, runtimeEntityId);
 	}
 

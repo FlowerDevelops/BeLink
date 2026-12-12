@@ -493,7 +493,11 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		Vector3f rot = packet.getRotation();
 		float pitch = rot != null ? rot.getX() : 0.0f;
 		float yaw = rot != null ? rot.getY() : 0.0f;
-		boolean teleport = packet.getMode() == MovePlayerPacket.Mode.TELEPORT;
+		// RESPAWN moves carry the same acknowledgement contract as
+		// TELEPORT: servers (e.g. PNX after its spawn search placeholder at
+		// Y=32768) ignore movement until HANDLE_TELEPORT acks the target.
+		boolean teleport = packet.getMode() == MovePlayerPacket.Mode.TELEPORT
+			|| packet.getMode() == MovePlayerPacket.Mode.RESPAWN;
 		if (teleport && !eyeOffsetDetected && startGamePos != null
 			&& Math.abs(pos.getX() - startGamePos[0]) < 0.01
 			&& Math.abs(pos.getZ() - startGamePos[2]) < 0.01) {
