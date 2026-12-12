@@ -77,6 +77,11 @@ public final class BedrockKeyPair {
 		return keyPair.getPublic();
 	}
 
+	/** The private key half - a credential, never log it. Used for login handshakes. */
+	public PrivateKey privateKey() {
+		return keyPair.getPrivate();
+	}
+
 	/**
 	 * Builds the self-signed head token of the login chain:
 	 * {@code {identityPublicKey: <Mojang root>, certificateAuthority: true}},

@@ -44,7 +44,7 @@ public final class OreButton extends AbstractButton {
 	/** Optional button icons are 256x256 textures. */
 	private static final int ICON_TEXTURE_SIZE = 256;
 
-	private final Variant variant;
+	private Variant variant;
 	private final Runnable onPressAction;
 	private final Identifier icon;
 	private boolean pressed;
@@ -60,6 +60,10 @@ public final class OreButton extends AbstractButton {
 		this.variant = Objects.requireNonNull(variant);
 		this.icon = icon;
 		this.onPressAction = Objects.requireNonNull(onPressAction);
+	}
+
+	public void setVariant(Variant variant) {
+		this.variant = Objects.requireNonNull(variant);
 	}
 
 	@Override

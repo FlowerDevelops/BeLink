@@ -34,9 +34,12 @@ public final class BeLinkConfig {
 	public static final String DEFAULT_TENANT = "consumers";
 	public static final List<String> DEFAULT_SCOPES = List.of("XboxLive.signin", "offline_access");
 
+	public static final String DEFAULT_SERVER_ADDRESS = "localhost:19132";
+
 	private String clientId = DEFAULT_CLIENT_ID;
 	private String tenant = DEFAULT_TENANT;
 	private List<String> scopes = new ArrayList<>(DEFAULT_SCOPES);
+	private String serverAddress = DEFAULT_SERVER_ADDRESS;
 
 	public BeLinkConfig() {
 	}
@@ -88,6 +91,15 @@ public final class BeLinkConfig {
 		this.scopes = parsed.isEmpty() ? new ArrayList<>(DEFAULT_SCOPES) : parsed;
 	}
 
+	public String getServerAddress() {
+		return serverAddress;
+	}
+
+	public void setServerAddress(String serverAddress) {
+		this.serverAddress = serverAddress == null || serverAddress.isBlank()
+			? DEFAULT_SERVER_ADDRESS : serverAddress.trim();
+	}
+
 	/** The {@code scope} form parameter for the device-code / token endpoints. */
 	public String scopeString() {
 		return String.join(" ", scopes);
@@ -123,6 +135,7 @@ public final class BeLinkConfig {
 			scopesArray.add(scope);
 		}
 		json.add("scopes", scopesArray);
+		json.addProperty("serverAddress", serverAddress);
 		return json;
 	}
 
@@ -140,6 +153,9 @@ public final class BeLinkConfig {
 		}
 		if (json.has("tenant") && json.get("tenant").isJsonPrimitive()) {
 			config.setTenant(json.get("tenant").getAsString());
+		}
+		if (json.has("serverAddress") && json.get("serverAddress").isJsonPrimitive()) {
+			config.setServerAddress(json.get("serverAddress").getAsString());
 		}
 		if (json.has("scopes")) {
 			JsonElement scopesElement = json.get("scopes");
@@ -171,12 +187,13 @@ public final class BeLinkConfig {
 		}
 		return Objects.equals(clientId, other.clientId)
 			&& Objects.equals(tenant, other.tenant)
-			&& Objects.equals(scopes, other.scopes);
+			&& Objects.equals(scopes, other.scopes)
+			&& Objects.equals(serverAddress, other.serverAddress);
 	}
 
 	@Override
 	public int hashCode() {
-		return Objects.hash(clientId, tenant, scopes);
+		return Objects.hash(clientId, tenant, scopes, serverAddress);
 	}
 
 	@Override

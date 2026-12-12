@@ -19,6 +19,7 @@ class BeLinkConfigTest {
 		// Whatever the build ships as its default client ID (may be empty).
 		assertEquals(BeLinkConfig.DEFAULT_CLIENT_ID, config.getClientId());
 		assertEquals(!BeLinkConfig.DEFAULT_CLIENT_ID.isBlank(), config.hasClientId());
+		assertEquals("localhost:19132", config.getServerAddress());
 	}
 
 	@Test

@@ -12,6 +12,7 @@ import dev.belink.config.BeLinkConfig;
 import dev.belink.config.ConfigStore;
 import dev.belink.gui.BeLinkScreen;
 import dev.belink.gui.OreButton;
+import dev.belink.net.BedrockConnectionManager;
 import dev.belink.net.BedrockProtocolInfo;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
@@ -35,6 +36,7 @@ public final class BeLinkClient implements ClientModInitializer {
 	private final AccountStore accountStore = new AccountStore();
 	private BeLinkConfig config;
 	private AuthService authService;
+	private BedrockConnectionManager connectionManager;
 
 	@Override
 	public void onInitializeClient() {
@@ -43,6 +45,7 @@ public final class BeLinkClient implements ClientModInitializer {
 		this.accountStore.load();
 		this.authService = new AuthService(accountStore,
 			new MicrosoftAuthClient(), new XboxLiveAuthClient(), new BedrockAuthClient());
+		this.connectionManager = new BedrockConnectionManager();
 		BeLink.LOGGER.info("BeLink initialized ({} account(s) saved, CloudburstMC protocol available: {}, latest codec protocol {}).",
 			accountStore.getAccounts().size(),
 			BedrockProtocolInfo.isAvailable(), BedrockProtocolInfo.isAvailable() ? BedrockProtocolInfo.latestProtocolVersion() : -1);
@@ -117,6 +120,10 @@ public final class BeLinkClient implements ClientModInitializer {
 
 	public AuthService getAuthService() {
 		return authService;
+	}
+
+	public BedrockConnectionManager getConnectionManager() {
+		return connectionManager;
 	}
 
 	/** Switches the active account in the switcher and repoints the auth service at it. */

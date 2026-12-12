@@ -5,11 +5,17 @@ no external proxy. BeLink embeds the [CloudburstMC Protocol](https://github.com/
 libraries (including their RakNet transport) in the mod jar and translates
 Bedrock packets to Java packets internally.
 
-> **Status: Milestone 1 — authentication and menu UI.**
+> **Status: Milestone 2 — server joining (session established).**
 > Sign-in (Microsoft device code → Xbox Live → XSTS → Bedrock identity chain),
-> token caching/refresh, and the BeLink menu are implemented. Packet
-> translation, world/entity handling and the actual Bedrock server connection
-> come in later milestones; joining a Bedrock server is not possible yet.
+> token caching/refresh, an account switcher, and the BeLink menu are
+> implemented — and BeLink can now **join a Bedrock server**: RakNet connect,
+> NetworkSettings/compression negotiation, login with the certificate chain,
+> the encryption handshake, resource-pack negotiation, and `StartGame`
+> (verified end-to-end against a Cloudburst test server). What is **not**
+> there yet is the Java-side world: packet translation (chunks, entities,
+> inventory) and rendering the Bedrock world in the Java client are the next
+> milestone, so a joined session currently reports its status in the menu
+> rather than showing the world.
 
 ## Requirements
 
@@ -29,7 +35,7 @@ against <https://fabricmc.net/develop> for 26.4: Loader 0.20.1, Fabric API
 
 ```bash
 export JAVA_HOME=/path/to/jdk-25   # any JDK 25
-./gradlew build        # builds build/libs/belink-0.3.4.jar
+./gradlew build        # builds build/libs/belink-0.4.0.jar
 ./gradlew test         # unit tests for the auth/config logic
 ./gradlew runClient    # launches a dev client
 ```
@@ -93,6 +99,14 @@ BeLink signs you in with Microsoft's OAuth2 **device code flow** as a
    sign in with another Microsoft account. Switching just changes which
    account's tokens BeLink uses — logging in as the same player again
    updates that account instead of duplicating it.
+6. To join a server, type its address into **Bedrock server**
+   (`play.example.com` or `play.example.com:19132`; the last address is
+   remembered in `config/belink.json`) and click **Join server**. BeLink
+   validates/refreshes your sign-in first, then connects and logs in —
+   if you're not signed in yet, Join starts the sign-in flow and connects
+   right after it. The button becomes **Disconnect** while connected.
+   (Cloudburst speaks the newest Bedrock protocol, 2259 / Minecraft
+   1.26.70; older servers will reject the login as outdated.)
 
 If the client ID is missing, Login explains what's needed instead of failing
 with an error dump.
@@ -101,7 +115,7 @@ with an error dump.
 
 | File | Contents |
 |---|---|
-| `config/belink.json` | Azure credentials: `clientId`, `tenant` (default `consumers`), `scopes`. Safe to edit by hand; the menu edits the same file. |
+| `config/belink.json` | Azure credentials (`clientId`, `tenant` default `consumers`, `scopes`) plus the last used `serverAddress`. Safe to edit by hand; the menu edits the same file. |
 | `config/belink-tokens.json` | **Secrets for every saved account**: Microsoft access/refresh tokens, Xbox/XSTS tokens, Bedrock certificate chains, and Bedrock private keys, plus which account is active. Written owner-only (`rw-------`) where supported. **Never share this file** — anyone holding it can sign in as you until you log out / revoke the session. |
 
 ## How sign-in works
@@ -134,7 +148,7 @@ src/main/java/dev/belink/
   BeLink.java            mod id + SLF4J logger
   config/                belink.json (Azure credentials) + belink-tokens.json (cache)
   auth/                  staged clients, AuthService, models, redaction
-  net/                   embedded CloudburstMC protocol (used from milestone 2)
+  net/                   Cloudburst RakNet client: login packet, session manager, server address
 src/client/java/dev/belink/
   client/                Fabric client entry point, menu-button hooks
   gui/                   the BeLink screen + Ore-style buttons

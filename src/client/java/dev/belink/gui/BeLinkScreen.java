@@ -7,6 +7,8 @@ import dev.belink.auth.model.AccountProfile;
 import dev.belink.auth.model.DeviceCode;
 import dev.belink.client.BeLinkClient;
 import dev.belink.config.BeLinkConfig;
+import dev.belink.net.BedrockConnectionManager;
+import dev.belink.net.ServerAddress;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
@@ -61,6 +63,8 @@ public final class BeLinkScreen extends Screen {
 	private EditBox clientIdField;
 	private EditBox tenantField;
 	private EditBox scopesField;
+	private EditBox serverField;
+	private OreButton joinButton;
 	private OreButton loginButton;
 	private OreButton logoutButton;
 	private OreButton copyButton;
@@ -79,7 +83,10 @@ public final class BeLinkScreen extends Screen {
 	private boolean statusIsError;
 	private boolean showAdvanced;
 	private boolean showAccounts;
+	private boolean pendingJoin;
 	private Future<?> loginFuture;
+	private BedrockConnectionManager.State lastConnState;
+	private String lastConnStatus = "";
 
 	// Layout, recomputed by relayout() (render thread only).
 	private int panelX;
@@ -93,6 +100,9 @@ public final class BeLinkScreen extends Screen {
 	private int deviceY = -1;
 	private int fieldsTop = -1;
 	private int footerY;
+	private int serverLabelY;
+	private int connDetailY = -1;
+	private boolean connDetailIsError;
 
 	public BeLinkScreen(Screen parent) {
 		super(Component.literal("BeLink"));
@@ -147,6 +157,16 @@ public final class BeLinkScreen extends Screen {
 		addRenderableWidget(addAccountButton);
 		addRenderableWidget(advancedToggleButton);
 		addRenderableWidget(doneButton);
+
+		joinButton = new OreButton(0, 0, 10, 24, Component.literal("Join server"),
+			OreButton.Variant.PRIMARY, this::onJoinPressed);
+		addRenderableWidget(joinButton);
+
+		serverField = credentialField("Bedrock server address", config.getServerAddress(),
+			value -> {
+				config.setServerAddress(value);
+				BeLinkClient.get().getConfigStore().save(config);
+			});
 
 		clientIdField = credentialField("Azure Application (client) ID", config.getClientId(),
 			value -> {
@@ -250,6 +270,31 @@ public final class BeLinkScreen extends Screen {
 			font.split(Component.literal(statusText == null ? "" : statusText), innerWidth).size()));
 		cursor += statusLines * 10 + 4;
 
+		// Server section: address + Join (the main action once signed in).
+		serverLabelY = cursor;
+		cursor += 10;
+		serverField.setX(innerX);
+		serverField.setY(cursor);
+		serverField.setWidth(innerWidth);
+		cursor += 20 + 6;
+		joinButton.setX(innerX);
+		joinButton.setY(cursor);
+		joinButton.setWidth(innerWidth);
+		joinButton.setHeight(24);
+		cursor += 24 + 6;
+
+		BedrockConnectionManager manager = BeLinkClient.get().getConnectionManager();
+		String connStatus = manager.getStatusText();
+		if (!connStatus.isBlank()) {
+			connDetailY = cursor;
+			connDetailIsError = manager.getState() == BedrockConnectionManager.State.DISCONNECTED;
+			int connLines = Math.min(2, Math.max(1, font.split(Component.literal(connStatus), innerWidth).size()));
+			cursor += connLines * 10 + 4;
+		} else {
+			connDetailY = -1;
+			connDetailIsError = false;
+		}
+
 		int buttonsY = cursor;
 		int halfWidth = (innerWidth - 8) / 2;
 		loginButton.setX(innerX);
@@ -348,9 +393,13 @@ public final class BeLinkScreen extends Screen {
 		doneButton.setHeight(22);
 		cursor += 22 + 8;
 
-		footerY = cursor;
-		int footerLines = Math.min(2, font.split(Component.literal(footerText()), innerWidth).size());
-		cursor += Math.max(1, footerLines) * 10 + 2;
+		if (showAdvanced) {
+			footerY = cursor;
+			int footerLines = Math.min(2, font.split(Component.literal(footerText()), innerWidth).size());
+			cursor += Math.max(1, footerLines) * 10 + 2;
+		} else {
+			footerY = -1;
+		}
 
 		panelBottom = cursor + 8;
 		updateWidgetStates();
@@ -362,7 +411,78 @@ public final class BeLinkScreen extends Screen {
 			: "Sign-in uses your Microsoft account. Your tokens stay on this device.";
 	}
 
-	// --- Login / logout -------------------------------------------------------
+	// --- Join / login / logout --------------------------------------------------
+
+	private void onJoinPressed() {
+		BedrockConnectionManager manager = BeLinkClient.get().getConnectionManager();
+		if (manager.isActive()) {
+			manager.disconnect("disconnect.disconnected");
+			relayout();
+			return;
+		}
+		if (busy) {
+			return;
+		}
+		ServerAddress address;
+		try {
+			address = ServerAddress.parse(serverField.getValue());
+		} catch (IllegalArgumentException e) {
+			setStatus(e.getMessage(), true);
+			return;
+		}
+		if (!BeLinkClient.get().getAuthService().isSignedIn()) {
+			// Sign in first, then join automatically (see login success).
+			pendingJoin = true;
+			onLoginPressed();
+			return;
+		}
+		startConnect(address);
+	}
+
+	/**
+	 * Validates/refreshes the auth chain in the background, then connects.
+	 * Runs entirely off the render thread.
+	 */
+	private void startConnect(ServerAddress address) {
+		busy = true;
+		setStatus("Checking sign-in…", false);
+		BeLinkConfig snapshot = new BeLinkConfig(config.getClientId(), config.getTenant(), config.getScopes());
+		LoginProgress progress = new LoginProgress() {
+			@Override
+			public void onDeviceCode(DeviceCode code) {
+			}
+
+			@Override
+			public void onStatus(String status) {
+				minecraft.execute(() -> setStatus(status, false));
+			}
+		};
+		loginFuture = LOGIN_EXECUTOR.submit(() -> {
+			try {
+				var auth = BeLinkClient.get().getAuthService();
+				auth.ensureValidChain(snapshot, progress);
+				var tokens = auth.getCache();
+				var keyPair = tokens.keyPair();
+				if (keyPair == null || tokens.fullLoginChain().isEmpty()) {
+					throw new AuthException("session", "Your sign-in needs a refresh. Click Login to sign in again.", true);
+				}
+				BeLinkClient.get().getConnectionManager().connect(
+					address, tokens.fullLoginChain(), keyPair, auth.displayName());
+			} catch (AuthException e) {
+				BeLink.LOGGER.warn("BeLink join failed at stage {}: {}", e.getStage(), e.getMessage());
+				minecraft.execute(() -> setStatus(e.getMessage(), true));
+			} catch (RuntimeException e) {
+				BeLink.LOGGER.warn("BeLink join failed unexpectedly: {}", e.getMessage());
+				minecraft.execute(() -> setStatus("Join failed unexpectedly. See the game log for details, then try again.", true));
+			} finally {
+				minecraft.execute(() -> {
+					busy = false;
+					relayout();
+				});
+			}
+			return null;
+		});
+	}
 
 	private void onLoginPressed() {
 		if (busy) {
@@ -370,6 +490,7 @@ public final class BeLinkScreen extends Screen {
 		}
 		String validation = config.validationError();
 		if (validation != null) {
+			pendingJoin = false;
 			if (!showAdvanced) {
 				showAdvanced = true;
 			}
@@ -409,13 +530,23 @@ public final class BeLinkScreen extends Screen {
 					if (!cancelled) {
 						String name = BeLinkClient.get().getAuthService().displayName();
 						setStatus(name.isBlank() ? "Signed in." : "Signed in as " + name + ".", false);
+						if (pendingJoin) {
+							pendingJoin = false;
+							try {
+								startConnect(ServerAddress.parse(serverField.getValue()));
+							} catch (IllegalArgumentException e) {
+								setStatus(e.getMessage(), true);
+							}
+						}
 					} else {
+						pendingJoin = false;
 						relayout();
 					}
 				});
 			} catch (AuthException e) {
 				BeLink.LOGGER.warn("BeLink login failed at stage {}: {}", e.getStage(), e.getMessage());
 				minecraft.execute(() -> {
+					pendingJoin = false;
 					restoreRegisteredAccountIfNeeded();
 					syncAccountRows();
 					setStatus(e.getMessage(), true);
@@ -425,6 +556,7 @@ public final class BeLinkScreen extends Screen {
 			} catch (RuntimeException e) {
 				BeLink.LOGGER.warn("BeLink login failed unexpectedly: {}", e.getMessage());
 				minecraft.execute(() -> {
+					pendingJoin = false;
 					restoreRegisteredAccountIfNeeded();
 					syncAccountRows();
 					setStatus("Login failed unexpectedly. See the game log for details, then try again.", true);
@@ -453,6 +585,7 @@ public final class BeLinkScreen extends Screen {
 		if (busy) {
 			return;
 		}
+		BeLinkClient.get().getConnectionManager().disconnect("disconnect.disconnected");
 		String removed = BeLinkClient.get().getAuthService().logout();
 		showAccounts = false;
 		syncAccountRows();
@@ -487,9 +620,27 @@ public final class BeLinkScreen extends Screen {
 	}
 
 	private void updateWidgetStates() {
+		var auth = BeLinkClient.get().getAuthService();
+		var manager = BeLinkClient.get().getConnectionManager();
+		boolean signedIn = auth.isSignedIn();
+		if (joinButton != null) {
+			if (manager.isActive()) {
+				joinButton.setMessage(Component.literal("Disconnect"));
+				joinButton.setVariant(OreButton.Variant.NEUTRAL);
+				joinButton.active = true;
+			} else {
+				joinButton.setMessage(Component.literal(busy ? "Connecting…" : "Join server"));
+				joinButton.setVariant(signedIn ? OreButton.Variant.PRIMARY : OreButton.Variant.SECONDARY);
+				joinButton.active = !busy;
+			}
+		}
+		if (serverField != null) {
+			serverField.setEditable(!busy && !manager.isActive());
+		}
 		if (loginButton != null) {
 			loginButton.active = !busy;
 			loginButton.setMessage(Component.literal(busy ? "Signing in…" : "Login"));
+			loginButton.setVariant(signedIn ? OreButton.Variant.SECONDARY : OreButton.Variant.PRIMARY);
 		}
 		if (logoutButton != null) {
 			logoutButton.active = !busy && BeLinkClient.get().getAuthService().isSignedIn();
@@ -526,6 +677,15 @@ public final class BeLinkScreen extends Screen {
 		if (loginButton != null && loginButton.active == busy) {
 			updateWidgetStates();
 		}
+		// Poll the connection manager (its callbacks run on Netty threads).
+		var manager = BeLinkClient.get().getConnectionManager();
+		var connState = manager.getState();
+		String connStatus = manager.getStatusText();
+		if (connState != lastConnState || !connStatus.equals(lastConnStatus)) {
+			lastConnState = connState;
+			lastConnStatus = connStatus;
+			relayout();
+		}
 	}
 
 	// --- Rendering --------------------------------------------------------------
@@ -555,6 +715,13 @@ public final class BeLinkScreen extends Screen {
 		// Status line with a state dot.
 		drawStatus(graphics, centerX);
 
+		// Server section label + live connection status.
+		graphics.text(font, "Bedrock server", innerX, serverLabelY, MUTED);
+		if (connDetailY >= 0) {
+			drawWrappedCentered(graphics, BeLinkClient.get().getConnectionManager().getStatusText(),
+				centerX, connDetailY, innerWidth, connDetailIsError ? RED : MUTED, 2);
+		}
+
 		// Device-code instructions, shown while a login is in flight.
 		DeviceCode code = deviceCode;
 		if (code != null && deviceY >= 0) {
@@ -574,7 +741,9 @@ public final class BeLinkScreen extends Screen {
 			graphics.text(font, "Scopes", innerX, fieldsTop + 64 + 1, MUTED);
 		}
 
-		drawWrappedCentered(graphics, footerText(), centerX, footerY, innerWidth, MUTED, 2);
+		if (footerY >= 0) {
+			drawWrappedCentered(graphics, footerText(), centerX, footerY, innerWidth, MUTED, 2);
+		}
 	}
 
 	private void drawStatus(GuiGraphicsExtractor graphics, int centerX) {

@@ -31,6 +31,12 @@ public final class BedrockProtocolInfo {
 		}
 	}
 
+	/** Minecraft version string of the latest bundled codec (e.g. "1.26.70"), or "unknown". */
+	public static String latestMinecraftVersion() {
+		BedrockCodec codec = latestCodec();
+		return codec != null ? codec.getMinecraftVersion() : "unknown";
+	}
+
 	/** Protocol version of the latest bundled codec, or {@code -1} if unavailable. */
 	public static int latestProtocolVersion() {
 		BedrockCodec codec = latestCodec();
