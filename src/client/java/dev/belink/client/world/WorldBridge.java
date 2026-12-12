@@ -180,6 +180,14 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	// feet, so every wire<->Java conversion goes through this constant.
 	// (StartGame/Respawn positions are feet already and are exempt.)
 	private static final double BEDROCK_EYE_OFFSET = 1.62;
+	/**
+	 * Runtime-detected wire offset: 1.62 on upstream/BDS-style servers,
+	 * 0 on legacy forks whose positions are plain feet (detected by
+	 * comparing the first teleport Y with the StartGame Y at the same X/Z).
+	 */
+	private volatile double eyeOffset = BEDROCK_EYE_OFFSET;
+	private volatile boolean eyeOffsetDetected;
+	private volatile double[] startGamePos;
 	private volatile int teleportAckPackets;
 	private volatile double[] pendingTeleport;
 	private boolean wasSprinting;
@@ -252,6 +260,9 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			default -> GameType.SURVIVAL;
 		};
 		Vector3f pos = packet.getPlayerPosition();
+		startGamePos = new double[]{pos.getX(), pos.getY(), pos.getZ()};
+		eyeOffset = BEDROCK_EYE_OFFSET;
+		eyeOffsetDetected = false;
 		Vector2f rot = packet.getRotation();
 		long runtimeId = packet.getRuntimeEntityId();
 		this.runtimeEntityId = runtimeId;
@@ -483,7 +494,21 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		float pitch = rot != null ? rot.getX() : 0.0f;
 		float yaw = rot != null ? rot.getY() : 0.0f;
 		boolean teleport = packet.getMode() == MovePlayerPacket.Mode.TELEPORT;
-		double feetY = pos.getY() - BEDROCK_EYE_OFFSET;
+		if (teleport && !eyeOffsetDetected && startGamePos != null
+			&& Math.abs(pos.getX() - startGamePos[0]) < 0.01
+			&& Math.abs(pos.getZ() - startGamePos[2]) < 0.01) {
+			double dy = pos.getY() - startGamePos[1];
+			if (Math.abs(dy) < 0.05) {
+				eyeOffset = 0.0;
+				eyeOffsetDetected = true;
+				BeLink.LOGGER.info("Wire positions are plain feet (teleportY == StartGameY); eye offset disabled");
+			} else if (Math.abs(dy - BEDROCK_EYE_OFFSET) < 0.05) {
+				eyeOffset = BEDROCK_EYE_OFFSET;
+				eyeOffsetDetected = true;
+				BeLink.LOGGER.info("Wire positions carry the +1.62 eye offset (teleportY == StartGameY + 1.62)");
+			}
+		}
+		double feetY = pos.getY() - eyeOffset;
 		if (teleport) {
 			pendingTeleport = new double[]{pos.getX(), feetY, pos.getZ(), yaw, pitch};
 			teleportAckPackets = 20;
@@ -533,7 +558,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		}
 		Vector3f delta = packet.getDelta();
 		// Correction positions are wire positions (feet + eye offset).
-		double x = pos.getX(), y = pos.getY() - BEDROCK_EYE_OFFSET, z = pos.getZ();
+		double x = pos.getX(), y = pos.getY() - eyeOffset, z = pos.getZ();
 		float dx = delta != null ? delta.getX() : 0.0f;
 		float dy = delta != null ? delta.getY() : 0.0f;
 		float dz = delta != null ? delta.getZ() : 0.0f;
@@ -812,6 +837,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		// Chunk cache radius/simulation distance are fixed for this bridge.
 		ClientPacketListener newListener = new ClientPacketListener(mc, connection, cookie);
 		initListenerBrand(newListener);
+		initListenerLoaded(newListener);
 		mc.gameMode = new net.minecraft.client.multiplayer.MultiPlayerGameMode(mc, newListener);
 		ClientLevel.ClientLevelData levelData = new ClientLevel.ClientLevelData(Difficulty.NORMAL, false, false);
 		ClientLevel newLevel = new ClientLevel(newListener, levelData, dimensionKey, dimensionType, 8, 8, mc.levelExtractor, 63);
@@ -1096,6 +1122,30 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	}
 
 	/**
+	 * Vanilla sets {@code clientLoaded} after the level-load tracker
+	 * reports ready following login. {@code LocalPlayer.tick()} gates
+	 * <em>all</em> local input/physics on it, so without this the player
+	 * never ticks (no gravity, no movement keys) in the fake world.
+	 */
+	private static void initListenerLoaded(ClientPacketListener listener) {
+		Class<?> cls = listener.getClass();
+		while (cls != null) {
+			try {
+				var field = cls.getDeclaredField("clientLoaded");
+				field.setAccessible(true);
+				field.setBoolean(listener, true);
+				return;
+			} catch (NoSuchFieldException e) {
+				cls = cls.getSuperclass();
+			} catch (ReflectiveOperationException e) {
+				BeLink.LOGGER.warn("Could not mark fake listener client-loaded (player will not tick): {}", e.getMessage());
+				return;
+			}
+		}
+		BeLink.LOGGER.warn("clientLoaded field not found on fake listener (player will not tick)");
+	}
+
+	/**
 	 * The fake listener never receives a brand packet, leaving serverBrand
 	 * null — which the F3 debug overlay dereferences (DebugEntryTps).
 	 */
@@ -1269,13 +1319,13 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		flushStalePartials();
 		if (authTick % 100 == 0) {
 			var currentDelta = p.getDeltaMovement();
-			BeLink.LOGGER.info("Movement diag tick={} pos=({},{},{}) delta=({},{},{}) onGround={} ticking={} sprint={} teleportAck={}",
+			BeLink.LOGGER.info("Movement diag tick={} pos=({},{},{}) delta=({},{},{}) onGround={} ticking={} sprint={} teleportAck={} eyeOffset={}",
 				authTick, p.getX(), p.getY(), p.getZ(), currentDelta.x, currentDelta.y, currentDelta.z,
-				p.onGround(), level.isTickingEntity(p), p.isSprinting(), teleportAckPackets);
+				p.onGround(), level.isTickingEntity(p), p.isSprinting(), teleportAckPackets, eyeOffset);
 		}
 		PlayerAuthInputPacket packet = new PlayerAuthInputPacket();
-		// Bedrock wire position = Java feet position + standing eye offset.
-		packet.setPosition(Vector3f.from((float) p.getX(), (float) (p.getY() + BEDROCK_EYE_OFFSET), (float) p.getZ()));
+		// Bedrock wire position = Java feet position + detected eye offset.
+		packet.setPosition(Vector3f.from((float) p.getX(), (float) (p.getY() + eyeOffset), (float) p.getZ()));
 		// Rotation is (pitch, yaw, headYaw).
 		packet.setRotation(Vector3f.from(p.getXRot(), p.getYRot(), p.getYRot()));
 		var delta = p.getDeltaMovement();
