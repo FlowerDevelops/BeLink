@@ -41,7 +41,7 @@ public final class OreButton extends AbstractButton {
 	private static final int TEXT_ON_SECONDARY = 0xFF1E1E1F;
 	private static final int TEXT_DISABLED = 0xFF58585A;
 
-	/** Icons for OreButton are the 256x256 BeLink logo texture. */
+	/** Optional button icons are 256x256 textures. */
 	private static final int ICON_TEXTURE_SIZE = 256;
 
 	private final Variant variant;

@@ -66,7 +66,7 @@ public final class BeLinkClient implements ClientModInitializer {
 				}
 				int y = columnBottom >= 0 ? columnBottom + 24 : scaledHeight / 4 + 48 + 4 * 24;
 				OreButton button;
-				if (y + 20 <= scaledHeight - 28) {
+				if (y + 20 <= scaledHeight - 4) {
 					button = new OreButton(centerX - 100, y, 200, 20,
 						Component.literal("BeLink"), OreButton.Variant.PRIMARY,
 						() -> client.setScreenAndShow(new BeLinkScreen(screen)));

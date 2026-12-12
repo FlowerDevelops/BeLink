@@ -8,11 +8,9 @@ import dev.belink.auth.model.DeviceCode;
 import dev.belink.client.BeLinkClient;
 import dev.belink.config.BeLinkConfig;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.Identifier;
 import net.minecraft.util.FormattedCharSequence;
 
 import java.util.ArrayList;
@@ -25,7 +23,7 @@ import java.util.concurrent.ThreadFactory;
 /**
  * The BeLink menu, styled after Bedrock's Ore UI (see the Minecraft Wiki
  * <i>Ore UI / Development Gallery</i> sign-in and profile screens): a dark
- * rounded panel with a lighter header strip, the BeLink logo, one green
+ * rounded panel with a lighter header strip, one green
  * primary action (Login), quiet secondary actions, an account switcher
  * (shown when signed in), and the Azure credential fields tucked behind an
  * <em>Advanced settings</em> toggle.
@@ -35,9 +33,6 @@ import java.util.concurrent.ThreadFactory;
  * Closing the screen cancels an in-flight login.</p>
  */
 public final class BeLinkScreen extends Screen {
-	public static final Identifier LOGO_ID =
-		Identifier.fromNamespaceAndPath(BeLink.MOD_ID, "textures/gui/belink_logo");
-
 	private static final int WHITE = 0xFFFFFF;
 	private static final int TEXT = 0xFFF4F6F9;
 	private static final int MUTED = 0xFFB1B2B5;
@@ -247,7 +242,7 @@ public final class BeLinkScreen extends Screen {
 		innerWidth = panelWidth - 32;
 		int centerX = width / 2;
 
-		headerY = panelY + 8;
+		headerY = panelY + 15;
 		int cursor = panelY + HEADER_HEIGHT + 10;
 
 		statusY = cursor;
@@ -554,13 +549,8 @@ public final class BeLinkScreen extends Screen {
 
 		int centerX = width / 2;
 
-		// Header strip: logo + wordmark, centred as a group.
-		String wordmark = "BeLink";
-		int logoSize = 24;
-		int groupWidth = logoSize + 8 + font.width(wordmark);
-		int headerX = centerX - groupWidth / 2;
-		graphics.blit(GuiPipeline.TEXTURED, LOGO_ID, headerX, headerY, 0.0f, 0.0f, logoSize, logoSize, 256, 256);
-		graphics.text(font, wordmark, headerX + logoSize + 8, headerY + (logoSize - 9) / 2, WHITE, true);
+		// Header strip: wordmark only, centred.
+		graphics.centeredText(font, "BeLink", centerX, headerY, WHITE);
 
 		// Status line with a state dot.
 		drawStatus(graphics, centerX);
