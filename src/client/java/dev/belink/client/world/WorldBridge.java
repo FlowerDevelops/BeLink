@@ -17,11 +17,20 @@ import net.minecraft.client.player.KeyboardInput;
 import net.minecraft.client.player.ItemActivation;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.ClientAsset;
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.HolderOwner;
+import net.minecraft.core.HolderSet;
 import net.minecraft.core.Registry;
 import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.RegistrationInfo;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.component.BlockTransformer;
+import net.minecraft.core.component.DataComponentMap;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.dispenser.DispenseBehaviorIds;
+import net.minecraft.core.dispenser.DropItemDispenseBehavior;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
@@ -29,8 +38,30 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.ServerLinks;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.tags.TagKey;
+import net.minecraft.util.Util;
+import net.minecraft.world.entity.animal.chicken.ChickenVariant;
+import net.minecraft.world.entity.animal.chicken.ChickenVariants;
+import net.minecraft.world.entity.variant.ModelAndTexture;
+import net.minecraft.world.entity.variant.SpawnPrioritySelectors;
+import net.minecraft.world.item.Instrument;
+import net.minecraft.world.item.Instruments;
+import net.minecraft.world.item.JukeboxSong;
+import net.minecraft.world.item.JukeboxSongs;
+import net.minecraft.world.item.component.BlockTransformers;
+import net.minecraft.world.item.equipment.trim.TrimMaterial;
+import net.minecraft.world.item.equipment.trim.TrimMaterials;
+import net.minecraft.world.item.equipment.trim.TrimPattern;
+import net.minecraft.world.item.equipment.trim.TrimPatterns;
+import net.minecraft.world.level.block.entity.BannerPattern;
+import net.minecraft.world.level.block.entity.BannerPatterns;
+import net.minecraft.world.level.block.entity.DecoratedPotPattern;
+import net.minecraft.world.level.block.entity.DecoratedPotPatterns;
 import net.minecraft.stats.StatsCounter;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.level.ChunkPos;
@@ -85,10 +116,19 @@ import org.cloudburstmc.protocol.bedrock.data.inventory.FullContainerName;
 import org.cloudburstmc.protocol.bedrock.data.inventory.ItemData;
 import org.jspecify.annotations.Nullable;
 
+import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 /**
  * Bridges a joined Bedrock session into the Java client: creates a vanilla
@@ -201,6 +241,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private BedrockConnectionManager manager;
 	private volatile InteractionBridge interactionBridge;
 	private volatile AttackBridge attackBridge;
+	private volatile InventoryClickBridge inventoryClickBridge;
 	private boolean interactionWarned;
 	private boolean attackWarned;
 
@@ -216,6 +257,9 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		this.interactionBridge = bridge;
 		manager.addListener(bridge);
 		this.attackBridge = new AttackBridge(manager, () -> runtimeEntityId, () -> ItemData.AIR);
+		InventoryClickBridge clicks = new InventoryClickBridge(manager);
+		this.inventoryClickBridge = clicks;
+		manager.addListener(clicks);
 		ClientTickEvents.END_CLIENT_TICK.register(client -> tickMovement(client));
 	}
 
@@ -826,7 +870,8 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		// crashes with "Components not bound yet".
 		bindDataComponents(registries);
 
-		DiscardConnection connection = new DiscardConnection();
+		DiscardConnection connection = new DiscardConnection(manager, () -> runtimeEntityId,
+			mc.getUser().getProfileId(), mc.getUser().getName());
 		var cookie = new CommonListenerCookie(
 			new LevelLoadTracker(),
 			new com.mojang.authlib.GameProfile(mc.getUser().getProfileId(), mc.getUser().getName()),
@@ -1077,6 +1122,20 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	 * Binds vanilla data components (item defaults etc.) onto the builtin
 	 * registry holders, mirroring {@code RegistryDataCollector} on a real
 	 * Java login. Idempotent; safe to re-run.
+	 *
+	 * <p>Root cause of missing inventory textures/names: every item's
+	 * {@code finalizeInitializer} sets {@code ITEM_NAME} and
+	 * {@code ITEM_MODEL}, and {@code ItemModelResolver} renders nothing when
+	 * {@code ITEM_MODEL} is null. Binding {@code DataComponentMap.EMPTY}
+	 * (the previous fallback) therefore made items invisible/unnamed and
+	 * also lost {@code MAX_STACK_SIZE}/{@code MAX_DAMAGE}/rarity/food/etc.
+	 * The full initializer pass needs server-synced datapack registries
+	 * (dispense behaviors, jukebox songs, ...) and bound tags
+	 * ({@code DamageTypeTags.IS_FIRE}, item/block/entity tags, ...) that
+	 * the bare client context lacks, so {@link DataComponentBindingContext}
+	 * supplies dummy registries/elements/tags for exactly those lookups.
+	 * The EMPTY binding in {@link #ensureItemComponentsBound()} remains
+	 * only as a last resort if the real build still fails.</p>
 	 */
 	private static void bindDataComponents(RegistryAccess.Frozen registries) {
 		if (dataComponentsBound) {
@@ -1086,27 +1145,461 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			// Mirror vanilla's multiplayer login: apply components for
 			// server-synced registries, plus items (whose holders are what
 			// ItemStack dereferences).
+			DataComponentBindingContext context = new DataComponentBindingContext(registries);
 			java.util.concurrent.atomic.AtomicInteger applied = new java.util.concurrent.atomic.AtomicInteger();
-			BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(registries).forEach(pending -> {
+			BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(context).forEach(pending -> {
 				if (pending.key().equals(Registries.ITEM)
 					|| net.minecraft.core.RegistrySynchronization.isNetworkable(pending.key())) {
 					pending.apply();
 					applied.incrementAndGet();
 				}
 			});
+			var stone = BuiltInRegistries.ITEM.get(Identifier.withDefaultNamespace("stone")).orElse(null);
+			if (stone == null || !stone.areComponentsBound()
+				|| stone.components().get(DataComponents.ITEM_MODEL) == null) {
+				throw new IllegalStateException("ITEM_MODEL still missing after data-component binding");
+			}
 			dataComponentsBound = true;
-			BeLink.LOGGER.info("Bound vanilla data components for Bedrock world ({} registries)", applied.get());
+			BeLink.LOGGER.info("Bound vanilla data components for Bedrock world ({} registries, dummy registries: {})",
+				applied.get(), context.describeDummies());
 			return;
 		} catch (RuntimeException e) {
-			// The full initializer pass needs server-synced datapack
-			// registries (dispense behavior, jukebox songs, ...) that the
-			// bare client context lacks. Fall back to binding an empty
-			// component map on every still-unbound item holder so that
-			// ItemStack construction (inventory, recipe book) works; a
+			// A dummy/tag lookup was still missing something unanticipated.
+			// Fall back to binding an empty component map on every
+			// still-unbound item holder so that ItemStack construction
+			// (inventory, recipe book) works; items bound above keep their
+			// real components (ensure... only fills null holders), and a
 			// later real Java login rebinds proper components.
 			BeLink.LOGGER.warn("Full data-component binding unavailable ({}); binding empty item components", e.getMessage());
 		}
 		ensureItemComponentsBound();
+	}
+
+	/**
+	 * Fallback {@link HolderLookup.Provider} wrapping the bridge registries
+	 * for the data-component initializer pass. Registries/keys/tags that
+	 * item initializers touch but the bare client lacks (the
+	 * server-synced datapack registries in
+	 * {@link RegistryDataLoader#SYNCHRONIZED_REGISTRIES} that item code
+	 * references, plus unbound tags on builtin registries) are answered
+	 * with benign dummy elements/tags built via the real public record
+	 * constructors. {@code listRegistryKeys()} stays close to the base
+	 * access (plus synchronized registries that are present in the base
+	 * or have a dummy factory) so {@code build()} only materializes
+	 * {@code PendingComponents} for registries we can actually look up.
+	 */
+	private static final class DataComponentBindingContext implements HolderLookup.Provider {
+		private final HolderLookup.Provider base;
+		private final Map<ResourceKey<? extends Registry<?>>, HolderLookup.RegistryLookup<?>> wrappers = new HashMap<>();
+		private final Map<ResourceKey<? extends Registry<?>>, HolderLookup.RegistryLookup<?>> dummies = new HashMap<>();
+		private final Set<String> warnedUnknown = new java.util.HashSet<>();
+
+		DataComponentBindingContext(HolderLookup.Provider base) {
+			this.base = base;
+		}
+
+		@Override
+		public Stream<ResourceKey<? extends Registry<?>>> listRegistryKeys() {
+			LinkedHashSet<ResourceKey<? extends Registry<?>>> keys =
+				new LinkedHashSet<>(base.listRegistryKeys().toList());
+			for (RegistryDataLoader.RegistryData<?> synced : RegistryDataLoader.SYNCHRONIZED_REGISTRIES) {
+				@SuppressWarnings("unchecked")
+				ResourceKey<? extends Registry<?>> key =
+					(ResourceKey<? extends Registry<?>>) (ResourceKey<?>) synced.key();
+				if (keys.contains(key)) {
+					continue;
+				}
+				boolean present;
+				try {
+					present = base.lookup(key).isPresent();
+				} catch (RuntimeException e) {
+					present = false;
+				}
+				if (present || dummyOwnerClass(key) != null) {
+					keys.add(key);
+				}
+			}
+			return keys.stream();
+		}
+
+		@Override
+		public <T> Optional<HolderLookup.RegistryLookup<T>> lookup(
+			ResourceKey<? extends Registry<? extends T>> key) {
+			HolderLookup.RegistryLookup<?> cached = wrappers.get(key);
+			if (cached != null) {
+				@SuppressWarnings("unchecked")
+				HolderLookup.RegistryLookup<T> hit = (HolderLookup.RegistryLookup<T>) cached;
+				return Optional.of(hit);
+			}
+			Optional<? extends HolderLookup.RegistryLookup<T>> primary;
+			try {
+				primary = base.lookup(key);
+			} catch (RuntimeException e) {
+				primary = Optional.empty();
+			}
+			HolderLookup.RegistryLookup<T> result;
+			if (primary.isPresent()) {
+				HolderLookup.RegistryLookup<T> delegate = primary.get();
+				freezeIfPossible(delegate);
+				result = new SynthesizingLookup<>(delegate);
+			} else {
+				result = dummyRegistry(key);
+			}
+			wrappers.put(key, result);
+			return Optional.of(result);
+		}
+
+		String describeDummies() {
+			List<String> names = dummies.keySet().stream()
+				.map(k -> k.identifier().toString()).sorted().toList();
+			return names.toString();
+		}
+
+		private <T> HolderLookup.RegistryLookup<T> dummyRegistry(
+			ResourceKey<? extends Registry<? extends T>> key) {
+			@SuppressWarnings("unchecked")
+			ResourceKey<? extends Registry<T>> registryKey =
+				(ResourceKey<? extends Registry<T>>) (ResourceKey<?>) key;
+			MappedRegistry<T> registry = new MappedRegistry<>(registryKey,
+				com.mojang.serialization.Lifecycle.stable());
+			Class<?> owner = dummyOwnerClass(key);
+			int registered = 0;
+			if (owner != null) {
+				for (ResourceKey<?> elementKey : resourceKeyFields(owner)) {
+					Object value = dummyElementValue(key, elementKey);
+					if (value == null) {
+						continue;
+					}
+					@SuppressWarnings("unchecked")
+					ResourceKey<T> typedKey = (ResourceKey<T>) elementKey;
+					registry.register(typedKey, (T) value, RegistrationInfo.BUILT_IN);
+					registered++;
+				}
+			}
+			registry.freeze();
+			registry.listElements().forEach(holder -> holder.bindComponents(DataComponentMap.EMPTY));
+			SynthesizingLookup<T> lookup = new SynthesizingLookup<>(registry);
+			dummies.put(key, lookup);
+			if (registered == 0 && warnedUnknown.add(key.identifier().toString())) {
+				BeLink.LOGGER.warn("No dummy elements known for registry {}; created empty fallback registry",
+					key.identifier());
+			}
+			return lookup;
+		}
+
+		private static void freezeIfPossible(HolderLookup.RegistryLookup<?> lookup) {
+			if (lookup instanceof MappedRegistry<?> mapped) {
+				try {
+					// Bridge fallback registries (damage types, biomes, ...)
+					// are handed out unfrozen; freezing binds holder values
+					// and empty tag sets, matching a real login's Frozen
+					// access. Already-frozen builtin registries no-op.
+					mapped.freeze();
+				} catch (RuntimeException e) {
+					BeLink.LOGGER.warn("Could not freeze registry {} for data-component binding: {}",
+						mapped.key().identifier(), e.getMessage());
+				}
+			}
+		}
+	}
+
+	/** Holder-class whose {@code ResourceKey} static fields enumerate a dummy registry's vanilla keys. */
+	private static Class<?> dummyOwnerClass(ResourceKey<?> registryKey) {
+		if (registryKey.equals(Registries.DISPENSE_BEHAVIOR)) {
+			return DispenseBehaviorIds.class;
+		}
+		if (registryKey.equals(Registries.JUKEBOX_SONG)) {
+			return JukeboxSongs.class;
+		}
+		if (registryKey.equals(Registries.DECORATED_POT_PATTERN)) {
+			return DecoratedPotPatterns.class;
+		}
+		if (registryKey.equals(Registries.TRIM_MATERIAL)) {
+			return TrimMaterials.class;
+		}
+		if (registryKey.equals(Registries.TRIM_PATTERN)) {
+			return TrimPatterns.class;
+		}
+		if (registryKey.equals(Registries.BLOCK_TRANSFORMER)) {
+			return BlockTransformers.class;
+		}
+		if (registryKey.equals(Registries.INSTRUMENT)) {
+			return Instruments.class;
+		}
+		if (registryKey.equals(Registries.CHICKEN_VARIANT)) {
+			return ChickenVariants.class;
+		}
+		if (registryKey.equals(Registries.BANNER_PATTERN)) {
+			return BannerPatterns.class;
+		}
+		if (registryKey.equals(Registries.DAMAGE_TYPE)) {
+			return DamageTypes.class;
+		}
+		return null;
+	}
+
+	/**
+	 * Benign dummy element for {@code elementKey} in a datapack registry,
+	 * via the element type's real public constructor; {@code null} when
+	 * the registry type is not one item initializers need. A fresh
+	 * instance is built per key (registries reject duplicate values).
+	 */
+	private static Object dummyElementValue(ResourceKey<?> registryKey, ResourceKey<?> elementKey) {
+		Identifier id = elementKey.identifier();
+		if (registryKey.equals(Registries.DISPENSE_BEHAVIOR)) {
+			// Element type is List<DispenseBehavior>; a fresh list each
+			// time (List.of() singletons would trip duplicate-value).
+			return new ArrayList<>(List.of(DropItemDispenseBehavior.INSTANCE));
+		}
+		if (registryKey.equals(Registries.JUKEBOX_SONG)) {
+			return new JukeboxSong(SoundEvents.MUSIC_DISC_13,
+				Component.translatable(Util.makeDescriptionId("jukebox_song", id)), 60.0F, 1);
+		}
+		if (registryKey.equals(Registries.DECORATED_POT_PATTERN)) {
+			return new DecoratedPotPattern(id.withSuffix("_pottery_pattern"));
+		}
+		if (registryKey.equals(Registries.TRIM_MATERIAL)) {
+			return new TrimMaterial(Identifier.withDefaultNamespace("trim/" + id.getPath()),
+				Component.translatable(Util.makeDescriptionId("trim_material", id)));
+		}
+		if (registryKey.equals(Registries.TRIM_PATTERN)) {
+			return new TrimPattern(id,
+				Component.translatable(Util.makeDescriptionId("trim_pattern", id)), false);
+		}
+		if (registryKey.equals(Registries.BLOCK_TRANSFORMER)) {
+			return new BlockTransformer(List.of());
+		}
+		if (registryKey.equals(Registries.INSTRUMENT)) {
+			return new Instrument(SoundEvents.GOAT_HORN_SOUND_VARIANTS.get(0), 7.0F, 256.0F, 0,
+				Component.translatable(Util.makeDescriptionId("instrument", id)));
+		}
+		if (registryKey.equals(Registries.CHICKEN_VARIANT)) {
+			String path = id.getPath();
+			Identifier texture = Identifier.withDefaultNamespace("entity/chicken/" + path);
+			return new ChickenVariant(
+				new ModelAndTexture<>(ChickenVariant.ModelType.NORMAL, texture),
+				new ClientAsset.ResourceTexture(
+					Identifier.withDefaultNamespace("entity/chicken/" + path + "_baby")),
+				SpawnPrioritySelectors.EMPTY);
+		}
+		if (registryKey.equals(Registries.BANNER_PATTERN)) {
+			return new BannerPattern(id, "block.minecraft.banner." + id.toShortLanguageKey());
+		}
+		if (registryKey.equals(Registries.DAMAGE_TYPE)) {
+			// Mirrors the bridgeRegistryAccess fallback damage types.
+			return new DamageType(id.getPath(), DamageScaling.NEVER, 0.0F,
+				DamageEffects.HURT, DeathMessageType.DEFAULT);
+		}
+		return null;
+	}
+
+	@SuppressWarnings("unchecked")
+	private static List<ResourceKey<?>> resourceKeyFields(Class<?> owner) {
+		Map<String, ResourceKey<?>> byIdentifier = new LinkedHashMap<>();
+		for (Field field : owner.getFields()) {
+			if (!ResourceKey.class.isAssignableFrom(field.getType())) {
+				continue;
+			}
+			try {
+				ResourceKey<?> value = (ResourceKey<?>) field.get(null);
+				if (value != null) {
+					// Dedup aliases (e.g. ChickenVariants.DEFAULT == TEMPERATE).
+					byIdentifier.putIfAbsent(value.identifier().toString(), value);
+				}
+			} catch (ReflectiveOperationException e) {
+				BeLink.LOGGER.warn("Could not read resource key field {} of {}: {}",
+					field.getName(), owner.getSimpleName(), e.getMessage());
+			}
+		}
+		return List.copyOf(byIdentifier.values());
+	}
+
+	/**
+	 * RegistryLookup wrapper that synthesizes unbound tags and (for
+	 * registries with a dummy factory) missing elements. Tag synthesis
+	 * builds a real bound {@link HolderSet.Named} via reflection — its
+	 * constructor and {@code bind} are package-private — containing a
+	 * best-effort holder (preferred element for known tags such as
+	 * {@code is_fire}/{@code pattern_item/flower}, else the last tag path
+	 * segment as an element key, else the first non-air element), so
+	 * consumers like {@code DamageResistant}/{@code Repairable}/
+	 * {@code Tool.Rule} can iterate it safely. Semantics are display-only
+	 * in this bridge (gameplay is Bedrock-server-authoritative).
+	 */
+	private static final class SynthesizingLookup<T> implements HolderLookup.RegistryLookup.Delegate<T> {
+		private final HolderLookup.RegistryLookup<T> parent;
+		private final Map<TagKey<T>, HolderSet.Named<T>> syntheticTags = new HashMap<>();
+		private final Map<ResourceKey<T>, Holder.Reference<T>> syntheticElements = new HashMap<>();
+
+		SynthesizingLookup(HolderLookup.RegistryLookup<T> parent) {
+			this.parent = parent;
+		}
+
+		@Override
+		public HolderLookup.RegistryLookup<T> parent() {
+			return parent;
+		}
+
+		@Override
+		public Optional<Holder.Reference<T>> get(ResourceKey<T> id) {
+			Optional<Holder.Reference<T>> found;
+			try {
+				found = parent.get(id);
+			} catch (RuntimeException e) {
+				found = Optional.empty();
+			}
+			if (found.isPresent()) {
+				return found;
+			}
+			Holder.Reference<T> cached = syntheticElements.get(id);
+			if (cached != null) {
+				return Optional.of(cached);
+			}
+			Object dummy = dummyElementValue(key(), id);
+			if (dummy == null) {
+				return Optional.empty();
+			}
+			Holder.Reference<T> reference = Holder.Reference.createStandAlone(parent, id);
+			bindValue(reference, dummy);
+			bindNoTags(reference);
+			reference.bindComponents(DataComponentMap.EMPTY);
+			syntheticElements.put(id, reference);
+			return Optional.of(reference);
+		}
+
+		@Override
+		public Optional<HolderSet.Named<T>> get(TagKey<T> id) {
+			Optional<HolderSet.Named<T>> found;
+			try {
+				found = parent.get(id);
+			} catch (RuntimeException e) {
+				// Unfrozen registries throw "Tags not bound" here.
+				found = Optional.empty();
+			}
+			if (found.isPresent()) {
+				return found;
+			}
+			return Optional.of(syntheticTag(id));
+		}
+
+		@Override
+		public Stream<Holder.Reference<T>> listElements() {
+			Stream<Holder.Reference<T>> elements;
+			try {
+				elements = parent.listElements();
+			} catch (RuntimeException e) {
+				elements = Stream.empty();
+			}
+			if (syntheticElements.isEmpty()) {
+				return elements;
+			}
+			return Stream.concat(elements, new ArrayList<>(syntheticElements.values()).stream());
+		}
+
+		@Override
+		public Stream<HolderSet.Named<T>> listTags() {
+			Stream<HolderSet.Named<T>> tags;
+			try {
+				tags = parent.listTags();
+			} catch (RuntimeException e) {
+				tags = Stream.empty();
+			}
+			if (syntheticTags.isEmpty()) {
+				return tags;
+			}
+			return Stream.concat(tags, new ArrayList<>(syntheticTags.values()).stream());
+		}
+
+		private HolderSet.Named<T> syntheticTag(TagKey<T> tag) {
+			HolderSet.Named<T> cached = syntheticTags.get(tag);
+			if (cached != null) {
+				return cached;
+			}
+			HolderSet.Named<T> named = createNamed(parent, tag, tagContents(tag));
+			syntheticTags.put(tag, named);
+			return named;
+		}
+
+		private List<Holder<T>> tagContents(TagKey<T> tag) {
+			List<Holder<T>> contents = new ArrayList<>();
+			for (String candidate : candidateElementPaths(tag.location().getPath())) {
+				ResourceKey<T> candidateKey =
+					ResourceKey.create(tag.registry(), Identifier.withDefaultNamespace(candidate));
+				this.get(candidateKey).ifPresent(holder -> {
+					if (!contents.contains(holder)) {
+						contents.add(holder);
+					}
+				});
+				if (!contents.isEmpty()) {
+					return contents;
+				}
+			}
+			try {
+				Holder.Reference<T> first = null;
+				for (var holder : parent.listElements().toList()) {
+					if (first == null) {
+						first = (Holder.Reference<T>) holder;
+					}
+					if (!"air".equals(holder.key().identifier().getPath())) {
+						contents.add(holder);
+						return contents;
+					}
+				}
+				if (first != null) {
+					contents.add(first);
+				}
+			} catch (RuntimeException ignored) {
+				// Empty contents: consumers iterate an empty set safely.
+			}
+			return contents;
+		}
+
+		private static List<String> candidateElementPaths(String tagPath) {
+			return switch (tagPath) {
+				case "is_fire" -> List.of("in_fire", "on_fire");
+				case "is_explosion" -> List.of("explosion", "player_explosion");
+				default -> {
+					int slash = tagPath.lastIndexOf('/');
+					yield slash >= 0 ? List.of(tagPath.substring(slash + 1)) : List.of();
+				}
+			};
+		}
+
+		private static <E> HolderSet.Named<E> createNamed(HolderOwner<E> owner, TagKey<E> tag,
+			List<Holder<E>> contents) {
+			try {
+				var ctor = HolderSet.Named.class.getDeclaredConstructor(HolderOwner.class, TagKey.class);
+				ctor.setAccessible(true);
+				@SuppressWarnings("unchecked")
+				HolderSet.Named<E> named = (HolderSet.Named<E>) ctor.newInstance(owner, tag);
+				var bind = HolderSet.Named.class.getDeclaredMethod("bind", List.class);
+				bind.setAccessible(true);
+				bind.invoke(named, List.copyOf(contents));
+				return named;
+			} catch (ReflectiveOperationException e) {
+				throw new IllegalStateException("Could not create synthetic tag " + tag, e);
+			}
+		}
+
+		private static void bindValue(Holder.Reference<?> reference, Object value) {
+			try {
+				var method = Holder.Reference.class.getDeclaredMethod("bindValue", Object.class);
+				method.setAccessible(true);
+				method.invoke(reference, value);
+			} catch (ReflectiveOperationException e) {
+				throw new IllegalStateException("Could not bind dummy element value", e);
+			}
+		}
+
+		private static void bindNoTags(Holder.Reference<?> reference) {
+			try {
+				var method = Holder.Reference.class.getDeclaredMethod("bindTags", Collection.class);
+				method.setAccessible(true);
+				method.invoke(reference, List.of());
+			} catch (ReflectiveOperationException e) {
+				throw new IllegalStateException("Could not bind dummy element tags", e);
+			}
+		}
 	}
 
 	private static void ensureItemComponentsBound() {
@@ -1414,10 +1907,11 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		}
 		wasJumping = jump;
 		boolean flying = p.getAbilities().flying;
-		if (jump && (swimming || flying)) {
+		boolean inWater = p.isInWater();
+		if (jump && (swimming || flying || inWater)) {
 			inputData.add(PlayerAuthInputData.WANT_UP);
 		}
-		if (sneak && (swimming || flying)) {
+		if (sneak && (swimming || flying || inWater)) {
 			inputData.add(PlayerAuthInputData.WANT_DOWN);
 		}
 		if (flying && !wasFlying) {
@@ -1452,6 +1946,11 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 						BeLink.LOGGER.warn("InteractionBridge failed: {}", e.getMessage());
 					}
 				}
+			}
+			// Inventory click/drag sync (legacy transactions vs server snapshot).
+			InventoryClickBridge clickBridge = inventoryClickBridge;
+			if (clickBridge != null) {
+				clickBridge.tick(client);
 			}
 			// Entity attacks (swing animations + ITEM_USE_ON_ENTITY transactions).
 			AttackBridge attacks = attackBridge;
@@ -1542,21 +2041,46 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	 * A Java-protocol connection that goes nowhere: the fake packet listener
 	 * requires a Connection, but all real traffic goes over the Bedrock
 	 * session. Sends are dropped (LocalPlayer sends movement packets here
-	 * every tick; the bridge sends Bedrock auth-input separately).
+	 * every tick; the bridge sends Bedrock auth-input separately) — except
+	 * chat/command packets, which are bridged to Bedrock chat/command
+	 * packets so the player can talk and run server commands.
 	 */
 	static final class DiscardConnection extends Connection {
-		DiscardConnection() {
+		private final BedrockConnectionManager manager;
+		private final java.util.function.LongSupplier runtimeEntityId;
+		private final java.util.UUID playerUuid;
+		private final String playerName;
+
+		DiscardConnection(BedrockConnectionManager manager, java.util.function.LongSupplier runtimeEntityId,
+			java.util.UUID playerUuid, String playerName) {
 			super(PacketFlow.CLIENTBOUND);
+			this.manager = manager;
+			this.runtimeEntityId = runtimeEntityId;
+			this.playerUuid = playerUuid;
+			this.playerName = playerName;
+		}
+
+		private void bridgeChat(Packet<?> packet) {
+			long runtimeId = runtimeEntityId.getAsLong();
+			if (packet instanceof net.minecraft.network.protocol.game.ServerboundChatPacket chat) {
+				ChatCommandBridge.sendChat(manager, runtimeId, playerUuid, playerName, chat.message());
+			} else if (packet instanceof net.minecraft.network.protocol.game.ServerboundChatCommandPacket cmd) {
+				// ChatScreen strips the leading slash before sending; Bedrock wants it back.
+				ChatCommandBridge.sendChat(manager, runtimeId, playerUuid, playerName, "/" + cmd.command());
+			} else if (packet instanceof net.minecraft.network.protocol.game.ServerboundChatCommandSignedPacket signed) {
+				ChatCommandBridge.sendChat(manager, runtimeId, playerUuid, playerName, "/" + signed.command());
+			}
+			// everything else: dropped, as before
 		}
 
 		@Override
 		public void send(Packet<?> packet) {
-			// dropped intentionally
+			bridgeChat(packet);
 		}
 
 		@Override
 		public void send(Packet<?> packet, @Nullable ChannelFutureListener listener, boolean flush) {
-			// dropped intentionally
+			bridgeChat(packet);
 		}
 	}
 }

@@ -11,6 +11,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.level.BlockDestructionProgress;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -48,6 +49,7 @@ import org.cloudburstmc.protocol.bedrock.packet.UpdateBlockPacket;
 
 import java.util.Map;
 import java.util.Set;
+import java.util.SortedSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -84,7 +86,10 @@ import java.util.function.Supplier;
  *       BLOCK_PREDICT_DESTROY once when the locally predicted block
  *       disappears, STOP_BREAK on release/retarget (upstream maps both
  *       STOP_BREAK and ABORT_BREAK to "clear session"). A ~5-tick cooldown
- *       after a predicted destroy mirrors vanilla's destroy delay.</li>
+ *       after a predicted destroy mirrors vanilla's destroy delay. The
+ *       crack overlay is normally driven by vanilla
+ *       {@code MultiPlayerGameMode}; {@link #driveCrackIfVanillaSilent}
+ *       only backfills it for sessions vanilla is not driving (see there).</li>
  *   <li>Block placement via auth-input {@link ItemUseTransaction}
  *       (action 0 = use-on-block, {@code PERFORM_ITEM_INTERACTION}) on
  *       use-key press edge, repeated after ~4 ticks while held only if the
@@ -147,6 +152,8 @@ public final class InteractionBridge implements BedrockConnectionManager.Listene
 	// --- render-thread-only interaction state -----------------------------------
 	private BlockPos breakPos;
 	private int breakFace;
+	/** Mirrors vanilla MultiPlayerGameMode's destroyProgress for the fallback crack drive. */
+	private float crackProgress;
 	private int breakCooldown;
 	private boolean attackWasDown;
 	private boolean useWasDown;
@@ -446,6 +453,7 @@ public final class InteractionBridge implements BedrockConnectionManager.Listene
 					addAction(packet.getPlayerActions(), PlayerActionType.STOP_BREAK, breakPos, breakFace);
 					packet.getInputData().add(PlayerAuthInputData.PERFORM_BLOCK_ACTIONS);
 				}
+				clearCrackSession(level, player.getId(), breakPos);
 				breakPos = null;
 				repeatAdjacent = null;
 				repeatCountdown = -1;
@@ -555,6 +563,7 @@ public final class InteractionBridge implements BedrockConnectionManager.Listene
 				boolean completed = level.getBlockState(breakPos).isAir() && !isDestroying(mc);
 				addAction(actions, completed ? PlayerActionType.BLOCK_PREDICT_DESTROY : PlayerActionType.STOP_BREAK,
 					breakPos, breakFace);
+				clearCrackSession(level, mc.player.getId(), breakPos);
 				if (completed) {
 					breakCooldown = BREAK_COOLDOWN_TICKS;
 				}
@@ -574,6 +583,7 @@ public final class InteractionBridge implements BedrockConnectionManager.Listene
 			boolean completed = localAir && (!samePos || !isDestroying(mc));
 			if (completed) {
 				addAction(actions, PlayerActionType.BLOCK_PREDICT_DESTROY, breakPos, breakFace);
+				clearCrackSession(level, mc.player.getId(), breakPos);
 				emitted = true;
 				completedPos = breakPos;
 				breakPos = null;
@@ -581,11 +591,14 @@ public final class InteractionBridge implements BedrockConnectionManager.Listene
 			} else if (!samePos) {
 				// Aim moved to another block (or off blocks) with the old block intact.
 				addAction(actions, PlayerActionType.STOP_BREAK, breakPos, breakFace);
+				clearCrackSession(level, mc.player.getId(), breakPos);
 				emitted = true;
 				breakPos = null;
 			} else {
 				breakFace = hitFace;
 				addAction(actions, PlayerActionType.CONTINUE_BREAK, breakPos, breakFace);
+				accumulateCrack(mc, level);
+				driveCrackIfVanillaSilent(mc, level);
 				packet.getInputData().add(PlayerAuthInputData.PERFORM_BLOCK_ACTIONS);
 				return;
 			}
@@ -598,6 +611,9 @@ public final class InteractionBridge implements BedrockConnectionManager.Listene
 				breakCooldown = 0;
 				breakPos = hitPos;
 				breakFace = hitFace;
+				// Vanilla startDestroyBlock also leaves progress at 0 (stage -1,
+				// no crack) until the first continue tick; mirror that.
+				crackProgress = 0.0f;
 				addAction(actions, PlayerActionType.START_BREAK, breakPos, breakFace);
 				emitted = true;
 			}
@@ -613,6 +629,117 @@ public final class InteractionBridge implements BedrockConnectionManager.Listene
 		} catch (RuntimeException ignored) {
 			return false;
 		}
+	}
+
+	// --- crack overlay (safety net for vanilla MultiPlayerGameMode) ------------
+	// 26.4 source findings: vanilla already drives cracks in the normal
+	// survival path — Minecraft.tick calls handleKeybinds (screen/overlay
+	// null only), startAttack -> MultiPlayerGameMode.startDestroyBlock and
+	// continueAttack -> continueDestroyBlock, which accumulate
+	// BlockState.getDestroyProgress(player, level, pos) and call
+	// ClientLevel.destroyBlockProgress(playerId, pos, getDestroyStage())
+	// with stage = progress>0 ? (int)(progress*10) : -1. Creative
+	// (instabuild) breaks instantly and never sets progress; chunk installs
+	// do not clear the map (removeBlockBreakingProgress only drops entries
+	// stale for >400 ticks); LevelExtractor draws whatever is in
+	// ClientLevel.destructionProgress(). But our Bedrock break sessions
+	// above are gated only on attack-key-down + no screen/spectator, while
+	// vanilla additionally requires e.g. mouse grabbed, !isUsingItem(),
+	// missTime==0, no piercing weapon, !isHandsBusy() and
+	// !blockActionRestricted — windows where we send START/CONTINUE to the
+	// Bedrock server but vanilla sets no crack at all. The helpers below
+	// backfill exactly those windows and otherwise never touch vanilla's
+	// entry: destroyBlockProgress with stage<0 removes by player id only
+	// (pos ignored), so clearing unconditionally on retarget could delete
+	// vanilla's fresh entry for the new target.
+
+	/** Adds one vanilla tick of destroy progress to {@link #crackProgress}. Render thread only. */
+	private void accumulateCrack(Minecraft mc, ClientLevel level) {
+		if (breakPos == null || mc.player == null) {
+			return;
+		}
+		try {
+			if (mc.player.getAbilities().instabuild) {
+				return; // creative: instant break, no crack progression (vanilla parity)
+			}
+			BlockState state = level.getBlockState(breakPos);
+			if (state.isAir()) {
+				return;
+			}
+			float increment = state.getDestroyProgress(mc.player, level, breakPos);
+			if (increment > 0.0f && Float.isFinite(increment)) {
+				crackProgress = Math.min(crackProgress + increment, 1.0f);
+			}
+		} catch (RuntimeException ignored) {
+		}
+	}
+
+	/**
+	 * Sets our estimated crack stage only when vanilla has no breaking-progress
+	 * entry for the local player (any position). Never overwrites vanilla.
+	 */
+	private void driveCrackIfVanillaSilent(Minecraft mc, ClientLevel level) {
+		if (breakPos == null || mc.player == null) {
+			return;
+		}
+		try {
+			if (mc.player.getAbilities().instabuild) {
+				return;
+			}
+			if (mc.gameMode != null
+				&& mc.player.blockActionRestricted(level, breakPos, mc.gameMode.getPlayerMode())) {
+				return; // vanilla startDestroyBlock refuses here; show no crack either
+			}
+			if (!level.getWorldBorder().isWithinBounds(breakPos)) {
+				return;
+			}
+			if (vanillaCrackPos(level, mc.player.getId()) != null) {
+				return; // vanilla is driving (this tick or a previous one): leave it alone
+			}
+			int stage = crackProgress > 0.0f ? Math.clamp((int) (crackProgress * 10.0f), 0, 9) : -1;
+			if (stage >= 0) {
+				level.destroyBlockProgress(mc.player.getId(), breakPos, stage);
+			}
+		} catch (RuntimeException ignored) {
+		}
+	}
+
+	/**
+	 * Clears the fallback crack for a finished/retargeted session. No-op when
+	 * vanilla has since moved its entry to a different block, because the
+	 * stage &lt; 0 removal is keyed by player id only and would delete that entry.
+	 */
+	private void clearCrackSession(ClientLevel level, int playerId, BlockPos pos) {
+		crackProgress = 0.0f;
+		if (pos == null) {
+			return;
+		}
+		try {
+			BlockPos vanillaPos = vanillaCrackPos(level, playerId);
+			if (vanillaPos != null && !vanillaPos.equals(pos)) {
+				return;
+			}
+			level.destroyBlockProgress(playerId, pos, -1);
+		} catch (RuntimeException ignored) {
+		}
+	}
+
+	/** Position of the local player's vanilla breaking-progress entry, or null if none. */
+	private static BlockPos vanillaCrackPos(ClientLevel level, int playerId) {
+		try {
+			for (SortedSet<BlockDestructionProgress> progresses : level.destructionProgress().values()) {
+				if (progresses == null) {
+					continue;
+				}
+				for (BlockDestructionProgress progress : progresses) {
+					if (progress != null && progress.getId() == playerId) {
+						return progress.getPos();
+					}
+				}
+			}
+		} catch (RuntimeException ignored) {
+		}
+		return null;
 	}
 
 	private static BlockPos copyPos(BlockPos pos) {
@@ -1001,7 +1128,17 @@ public final class InteractionBridge implements BedrockConnectionManager.Listene
 	}
 
 	private void resetRenderState() {
+		if (breakPos != null) {
+			try {
+				Minecraft mc = Minecraft.getInstance();
+				if (mc != null && mc.player != null && mc.level instanceof ClientLevel level) {
+					clearCrackSession(level, mc.player.getId(), breakPos);
+				}
+			} catch (RuntimeException ignored) {
+			}
+		}
 		breakPos = null;
+		crackProgress = 0.0f;
 		breakFace = 0;
 		breakCooldown = 0;
 		attackWasDown = false;

@@ -115,13 +115,19 @@ public final class ItemTranslator {
 		}
 		if (identifier == null || identifier.isBlank()) {
 			warnOnce("<no-identifier>");
-			return new ItemStack(Items.STONE, data.getCount());
+			ItemStack stack = new ItemStack(Items.STONE, data.getCount());
+			applyDisplay(stack, data.getTag());
+			applyFallbackStoneName(stack, data, identifier);
+			return stack;
 		}
 
 		Item item = lookupItem(identifier, blockIdentifier, blockState, data.getDamage());
 		if (item == null) {
 			warnOnce(identifier);
-			return new ItemStack(Items.STONE, data.getCount());
+			ItemStack stack = new ItemStack(Items.STONE, data.getCount());
+			applyDisplay(stack, data.getTag());
+			applyFallbackStoneName(stack, data, identifier);
+			return stack;
 		}
 		ItemStack stack = new ItemStack(item, data.getCount());
 		if (data.getDamage() > 0 && stack.isDamageableItem()) {
@@ -243,6 +249,166 @@ public final class ItemTranslator {
 		} catch (RuntimeException ignored) {
 			// Malformed display NBT keeps the plain stack.
 		}
+	}
+
+	/**
+	 * Names a stack that fell back to stone because no Java item mapping
+	 * exists (unknown/custom, usually {@code DATA_DRIVEN}, Bedrock items).
+	 * Priority: a tag {@code display.Name} already applied by
+	 * {@link #applyDisplay} (kept as-is), then a display name from the
+	 * item definition's component data, then a prettified identifier —
+	 * instead of every such item reading "Stone" in the inventory.
+	 * Only called on the stone-fallback paths; block-definition items
+	 * that map normally keep their vanilla {@code ITEM_NAME}.
+	 */
+	private static void applyFallbackStoneName(ItemStack stack, ItemData data, String identifier) {
+		try {
+			if (stack.has(DataComponents.CUSTOM_NAME)) {
+				return;
+			}
+			String componentName = displayNameFromComponentData(
+				data != null ? data.getDefinition() : null);
+			if (componentName != null && !componentName.isBlank()) {
+				stack.set(DataComponents.CUSTOM_NAME, legacyText(componentName));
+				return;
+			}
+			if (identifier != null && !identifier.isBlank()) {
+				String prettified = prettifyIdentifier(identifier);
+				if (!prettified.isBlank()) {
+					stack.set(DataComponents.CUSTOM_NAME, Component.literal(prettified));
+				}
+			}
+		} catch (RuntimeException ignored) {
+			// Malformed component data keeps the plain stone stack.
+		}
+	}
+
+	/**
+	 * Extracts a display name from a component-based item definition's
+	 * component data ({@code ItemDefinition.getComponentData()}), e.g.
+	 * Bedrock's {@code minecraft:display_name} component
+	 * ({@code {"value": "Custom Name"}}), searching nested maps/lists a
+	 * few levels deep. Returns {@code null} when none is present.
+	 */
+	private static String displayNameFromComponentData(ItemDefinition definition) {
+		if (definition == null) {
+			return null;
+		}
+		org.cloudburstmc.nbt.NbtMap componentData;
+		try {
+			componentData = definition.getComponentData();
+		} catch (RuntimeException e) {
+			return null;
+		}
+		if (componentData == null || componentData.isEmpty()) {
+			return null;
+		}
+		return findDisplayName(componentData, 0);
+	}
+
+	private static final String[] DISPLAY_NAME_KEYS = {
+		"minecraft:display_name", "display_name",
+		"minecraft:custom_name", "custom_name",
+		"minecraft:name", "displayName", "name", "Name"
+	};
+
+	private static String findDisplayName(Object node, int depth) {
+		if (node == null || depth > 6) {
+			return null;
+		}
+		if (node instanceof Map<?, ?> map) {
+			for (String key : DISPLAY_NAME_KEYS) {
+				if (map.containsKey(key)) {
+					String text = extractDisplayValue(map.get(key), depth + 1);
+					if (text != null && !text.isBlank()) {
+						return text;
+					}
+				}
+			}
+			// Any namespaced variant, e.g. "custom:display_name".
+			for (Map.Entry<?, ?> entry : map.entrySet()) {
+				String key = String.valueOf(entry.getKey()).toLowerCase(Locale.ROOT);
+				if (key.endsWith("display_name") || key.endsWith("custom_name")) {
+					String text = extractDisplayValue(entry.getValue(), depth + 1);
+					if (text != null && !text.isBlank()) {
+						return text;
+					}
+				}
+			}
+			for (Object value : map.values()) {
+				String text = findDisplayName(value, depth + 1);
+				if (text != null && !text.isBlank()) {
+					return text;
+				}
+			}
+			return null;
+		}
+		if (node instanceof Iterable<?> iterable) {
+			for (Object element : iterable) {
+				String text = findDisplayName(element, depth + 1);
+				if (text != null && !text.isBlank()) {
+					return text;
+				}
+			}
+		}
+		return null;
+	}
+
+	private static String extractDisplayValue(Object value, int depth) {
+		if (value == null || depth > 6) {
+			return null;
+		}
+		if (value instanceof String text) {
+			return text.isBlank() ? null : text;
+		}
+		if (value instanceof Map<?, ?> map) {
+			for (String key : new String[]{"value", "text", "name", "Name", "title"}) {
+				if (map.containsKey(key)) {
+					String text = extractDisplayValue(map.get(key), depth + 1);
+					if (text != null && !text.isBlank()) {
+						return text;
+					}
+				}
+			}
+			return findDisplayName(map, depth + 1);
+		}
+		if (value instanceof Iterable<?> iterable) {
+			for (Object element : iterable) {
+				String text = extractDisplayValue(element, depth + 1);
+				if (text != null && !text.isBlank()) {
+					return text;
+				}
+			}
+		}
+		return null;
+	}
+
+	/** {@code cubecraft:my_epic_sword} -&gt; {@code "My Epic Sword"}. */
+	private static String prettifyIdentifier(String identifier) {
+		String shortId = shortName(identifier);
+		int slash = shortId.lastIndexOf('/');
+		if (slash >= 0) {
+			shortId = shortId.substring(slash + 1);
+		}
+		// Legacy ids are lowercase; a PascalCase token here is the
+		// SimpleBlockDefinition class-name placeholder, not an item id.
+		if (shortId.isEmpty() || Character.isUpperCase(shortId.charAt(0))) {
+			return "";
+		}
+		StringBuilder result = new StringBuilder();
+		for (String token : shortId.split("[^A-Za-z0-9]+")) {
+			if (token.isEmpty()) {
+				continue;
+			}
+			if (!result.isEmpty()) {
+				result.append(' ');
+			}
+			result.append(Character.toUpperCase(token.charAt(0)));
+			if (token.length() > 1) {
+				result.append(token.substring(1).toLowerCase(Locale.ROOT));
+			}
+		}
+		return result.toString();
 	}
 
 	/**

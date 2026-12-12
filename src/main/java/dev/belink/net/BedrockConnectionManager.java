@@ -46,12 +46,14 @@ import org.cloudburstmc.protocol.bedrock.packet.MovePlayerPacket;
 import org.cloudburstmc.protocol.bedrock.packet.CorrectPlayerMovePredictionPacket;
 import org.cloudburstmc.protocol.bedrock.packet.SetEntityMotionPacket;
 import org.cloudburstmc.protocol.bedrock.packet.AddEntityPacket;
+import org.cloudburstmc.protocol.bedrock.packet.AddItemEntityPacket;
 import org.cloudburstmc.protocol.bedrock.packet.AddPlayerPacket;
 import org.cloudburstmc.protocol.bedrock.packet.MoveEntityAbsolutePacket;
 import org.cloudburstmc.protocol.bedrock.packet.MoveEntityDeltaPacket;
 import org.cloudburstmc.protocol.bedrock.packet.SetEntityDataPacket;
 import org.cloudburstmc.protocol.bedrock.packet.RemoveEntityPacket;
 import org.cloudburstmc.protocol.bedrock.packet.AnimatePacket;
+import org.cloudburstmc.protocol.bedrock.packet.EntityEventPacket;
 import org.cloudburstmc.protocol.bedrock.packet.UpdateBlockPacket;
 import org.cloudburstmc.protocol.bedrock.packet.UpdateAttributesPacket;
 import org.cloudburstmc.protocol.bedrock.packet.UpdateAbilitiesPacket;
@@ -130,6 +132,9 @@ public final class BedrockConnectionManager {
 		default void onAddPlayer(AddPlayerPacket packet) {
 		}
 
+		default void onAddItemEntity(AddItemEntityPacket packet) {
+		}
+
 		default void onMoveEntityAbsolute(MoveEntityAbsolutePacket packet) {
 		}
 
@@ -143,6 +148,9 @@ public final class BedrockConnectionManager {
 		}
 
 		default void onAnimate(AnimatePacket packet) {
+		}
+
+		default void onEntityEvent(EntityEventPacket packet) {
 		}
 
 		default void onUpdateBlock(UpdateBlockPacket packet) {
@@ -859,6 +867,12 @@ public final class BedrockConnectionManager {
 		}
 
 		@Override
+		public PacketSignal handle(AddItemEntityPacket packet) {
+			notifyListener(l -> l.onAddItemEntity(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
 		public PacketSignal handle(MoveEntityAbsolutePacket packet) {
 			notifyListener(l -> l.onMoveEntityAbsolute(packet));
 			return PacketSignal.HANDLED;
@@ -885,6 +899,12 @@ public final class BedrockConnectionManager {
 		@Override
 		public PacketSignal handle(AnimatePacket packet) {
 			notifyListener(l -> l.onAnimate(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(EntityEventPacket packet) {
+			notifyListener(l -> l.onEntityEvent(packet));
 			return PacketSignal.HANDLED;
 		}
 

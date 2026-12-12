@@ -10,6 +10,7 @@ import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.player.RemotePlayer;
 import net.minecraft.client.resources.DefaultPlayerSkin;
+import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
@@ -31,12 +32,14 @@ import org.cloudburstmc.math.vector.Vector3f;
 import org.cloudburstmc.protocol.bedrock.data.AttributeData;
 import org.cloudburstmc.protocol.bedrock.data.entity.EntityDataMap;
 import org.cloudburstmc.protocol.bedrock.data.entity.EntityDataTypes;
+import org.cloudburstmc.protocol.bedrock.data.entity.EntityEventType;
 import org.cloudburstmc.protocol.bedrock.data.entity.EntityFlag;
 import org.cloudburstmc.protocol.bedrock.data.inventory.HandSlot;
 import org.cloudburstmc.protocol.bedrock.data.inventory.ItemData;
 import org.cloudburstmc.protocol.bedrock.packet.AddEntityPacket;
 import org.cloudburstmc.protocol.bedrock.packet.AddPlayerPacket;
 import org.cloudburstmc.protocol.bedrock.packet.AnimatePacket;
+import org.cloudburstmc.protocol.bedrock.packet.EntityEventPacket;
 import org.cloudburstmc.protocol.bedrock.packet.MobArmorEquipmentPacket;
 import org.cloudburstmc.protocol.bedrock.packet.MobEquipmentPacket;
 import org.cloudburstmc.protocol.bedrock.packet.MoveEntityAbsolutePacket;
@@ -74,7 +77,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  * there into per-entity {@link TrackedState} (volatile fields, updated under
  * the state lock), then applied on the render thread via
  * {@code Minecraft.execute}. A client-tick flush additionally spawns any
- * entity whose Add packet raced ahead of level creation.</p>
+ * entity whose Add packet raced ahead of level creation. Hurt feedback
+ * (entity events / animate crits / HURT_TICKS metadata) is sequenced into
+ * {@link TrackedState} the same way and flashed on the render thread;
+ * DEATH only zeroes health so the death fall plays until the authoritative
+ * RemoveEntity arrives.</p>
  *
  * <p>Java entity ids are assigned locally from a counter starting at
  * 1_000_000 (Bedrock runtime ids overflow Java {@code int} and unique ids are
@@ -136,6 +143,10 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 		volatile @Nullable String username;
 		volatile boolean dead;
 		volatile boolean removed;
+		/** Netty-written: incremented (under state lock) for each hurt feedback event. */
+		volatile int hurtSeq;
+		/** Netty-written: EntityEvent DEATH seen; cleared on Add/Respawn. Not {@link #dead} (spawn-failure). */
+		volatile boolean deathPending;
 
 		volatile boolean hasPosition;
 		volatile double x;
@@ -166,6 +177,10 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 		// Written on the render thread only.
 		volatile @Nullable Entity entity;
 		volatile @Nullable ClientLevel spawnedLevel;
+		/** Render-thread only: last hurtSeq already flashed. */
+		int appliedHurtSeq;
+		/** Render-thread only: deathPending already applied as health 0. */
+		boolean appliedDeath;
 
 		TrackedState(long runtimeId) {
 			this.runtimeId = runtimeId;
@@ -178,12 +193,18 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 		boolean namePresent,
 		@Nullable String name,
 		@Nullable Boolean nametagAlwaysShow,
-		@Nullable Float scale
+		@Nullable Float scale,
+		@Nullable Integer hurtTicks
 	) {
 		static final MetadataSnapshot EMPTY =
-			new MetadataSnapshot(new EnumMap<>(EntityFlag.class), false, null, null, null);
+			new MetadataSnapshot(new EnumMap<>(EntityFlag.class), false, null, null, null, null);
 
-		/** Layers {@code incoming} over {@code this}; present fields of incoming win. */
+		/**
+		 * Layers {@code incoming} over {@code this}; present fields of incoming win.
+		 * {@code hurtTicks} is the exception: it is a one-shot flash trigger
+		 * (remaining hurt ticks on the wire), not sticky state, so a later packet
+		 * without the key clears it instead of re-flashing on every metadata apply.
+		 */
 		MetadataSnapshot mergedWith(MetadataSnapshot incoming) {
 			EnumMap<EntityFlag, Boolean> merged = new EnumMap<>(EntityFlag.class);
 			merged.putAll(this.flags);
@@ -193,7 +214,8 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 				incoming.namePresent || this.namePresent,
 				incoming.namePresent ? incoming.name : this.name,
 				incoming.nametagAlwaysShow != null ? incoming.nametagAlwaysShow : this.nametagAlwaysShow,
-				incoming.scale != null ? incoming.scale : this.scale);
+				incoming.scale != null ? incoming.scale : this.scale,
+				incoming.hurtTicks);
 		}
 
 		static MetadataSnapshot capture(@Nullable EntityDataMap map) {
@@ -214,8 +236,9 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 				CharSequence name = namePresent ? map.get(EntityDataTypes.NAME) : null;
 				Byte nametag = map.get(EntityDataTypes.NAMETAG_ALWAYS_SHOW);
 				Float scale = map.get(EntityDataTypes.SCALE);
+				Integer hurtTicks = map.get(EntityDataTypes.HURT_TICKS);
 				return new MetadataSnapshot(flags, namePresent,
-					name != null ? name.toString() : null, nametag != null ? nametag != 0 : null, scale);
+					name != null ? name.toString() : null, nametag != null ? nametag != 0 : null, scale, hurtTicks);
 			} catch (RuntimeException e) {
 				return EMPTY;
 			}
@@ -277,6 +300,7 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 			state.isPlayer = false;
 			state.dead = false;
 			state.removed = false;
+			state.deathPending = false;
 			Vector3f pos = packet.getPosition();
 			if (pos != null) {
 				state.x = pos.getX();
@@ -321,6 +345,7 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 			state.isPlayer = true;
 			state.dead = false;
 			state.removed = false;
+			state.deathPending = false;
 			state.uuid = packet.getUuid() != null ? packet.getUuid() : generatedUuid(runtimeId);
 			String username = packet.getUsername();
 			state.username = username != null && !username.isBlank() ? username : "Player";
@@ -525,7 +550,8 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 		if (state == null) {
 			return;
 		}
-		if (packet.getAction() == AnimatePacket.Action.SWING_ARM) {
+		AnimatePacket.Action action = packet.getAction();
+		if (action == AnimatePacket.Action.SWING_ARM) {
 			InteractionHand hand = packet.getHand() == HandSlot.OFFHAND
 				? InteractionHand.OFF_HAND
 				: InteractionHand.MAIN_HAND;
@@ -535,9 +561,135 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 					living.swing(hand, SwingAnimation.DEFAULT, false);
 				}
 			});
+		} else if (action == AnimatePacket.Action.CRITICAL_HIT
+			|| action == AnimatePacket.Action.MAGIC_CRITICAL_HIT) {
+			// NOTE: this codec's AnimatePacket.Action has no HURT value, and
+			// CRITICAL_HIT is the ATTACKER's animation in Bedrock (Geyser
+			// preserves the entity id Java<->Bedrock for crit animates):
+			// spawn crit particles at the packet entity, but do NOT red-flash
+			// it — the victim's hurt arrives via EntityEventPacket HURT and
+			// HURT_TICKS metadata. (If a server turns out to target the
+			// victim here, the particles still land on the victim; only a
+			// hurtTime set would need adding.)
+			runOnRender(() -> spawnCritParticles(state));
 		} else if (logFirst("animateOther")) {
 			BeLink.LOGGER.info("Ignoring Animate action {} for runtime {}", packet.getAction(), packet.getRuntimeEntityId());
 		}
+	}
+
+	/**
+	 * Hurt/death feedback from {@code EntityEventPacket} (Netty thread:
+	 * sequenced into {@link TrackedState}, applied on the render thread).
+	 *
+	 * <p><b>Not yet wired:</b> {@code BedrockConnectionManager} currently has
+	 * no {@code Listener.onEntityEvent} default method and no
+	 * {@code SessionHandler.handle(EntityEventPacket)} dispatch, so this
+	 * method is deliberately declared without {@code @Override} (adding it
+	 * now would not compile) and will become the override as soon as the
+	 * manager dispatch is added. Until then, hurt visuals still work via
+	 * the HURT_TICKS metadata path in {@link #applyMetadata}.</p>
+	 */
+	public void onEntityEvent(EntityEventPacket packet) {
+		if (packet == null) {
+			return;
+		}
+		TrackedState state = byRuntime.get(packet.getRuntimeEntityId());
+		if (state == null) {
+			return; // local player is never tracked; self hurt/health is owned elsewhere
+		}
+		EntityEventType type = packet.getType();
+		if (type == EntityEventType.HURT || type == EntityEventType.HURT_WITHOUT_RECEIVING_DAMAGE) {
+			synchronized (state) {
+				state.hurtSeq++;
+			}
+			runOnRender(() -> applyPendingDamageVisuals(state));
+		} else if (type == EntityEventType.DEATH) {
+			synchronized (state) {
+				state.deathPending = true;
+				state.hurtSeq++;
+			}
+			if (logFirst("entityDeath")) {
+				BeLink.LOGGER.info("EntityEvent DEATH for runtime {} (health zeroed; removal waits for RemoveEntity)",
+					packet.getRuntimeEntityId());
+			}
+			runOnRender(() -> applyPendingDamageVisuals(state));
+		} else if (logFirst("entityEventOther")) {
+			BeLink.LOGGER.info("Ignoring EntityEvent {} for runtime {}", type, packet.getRuntimeEntityId());
+		}
+	}
+
+	/** Crit particles around the tracked entity. Render thread only. */
+	private void spawnCritParticles(TrackedState state) {
+		Entity entity = state.entity;
+		if (entity == null || entity.isRemoved() || entity.level() == null) {
+			return;
+		}
+		try {
+			for (int i = 0; i < 15; i++) {
+				entity.level().addParticle(ParticleTypes.CRIT,
+					entity.getRandomX(1.0), entity.getRandomY(), entity.getRandomZ(1.0),
+					(Math.random() - 0.5) * 0.2, -Math.random() * 0.1 + 0.1, (Math.random() - 0.5) * 0.2);
+			}
+		} catch (RuntimeException e) {
+			if (logFirst("critParticlesFail")) {
+				BeLink.LOGGER.debug("Could not spawn crit particles: {}", e.getMessage());
+			}
+		}
+	}
+
+	/**
+	 * Applies sequenced hurt/death visuals to the spawned entity. Render
+	 * thread only; called from {@link #applyState}, the client-tick flush
+	 * and explicitly scheduled from the hurt callbacks. LivingEntities only:
+	 * vanilla's red flash is {@code hurtTime}/{@code hurtDuration} (both
+	 * public, set to 10 by {@code LivingEntity.animateHurt}) and the death
+	 * fall is driven by health 0 advancing {@code deathTime} on the client.
+	 * {@code lastHurtByMobTimestamp} is private with no setter in 26.4 and is
+	 * intentionally left alone.
+	 */
+	private void applyPendingDamageVisuals(TrackedState state) {
+		Entity entity = state.entity;
+		if (entity == null) {
+			return; // not spawned yet; applyState re-checks after spawning
+		}
+		if (!(entity instanceof LivingEntity living)) {
+			state.appliedHurtSeq = state.hurtSeq;
+			return;
+		}
+		if (state.hurtSeq != state.appliedHurtSeq) {
+			applyHurtFlash(living);
+			state.appliedHurtSeq = state.hurtSeq;
+		}
+		if (state.deathPending && !state.appliedDeath) {
+			try {
+				// Death fall only; do not remove — RemoveEntityPacket is authoritative.
+				living.setHealth(0.0f);
+			} catch (RuntimeException e) {
+				if (logFirst("deathApplyFail")) {
+					BeLink.LOGGER.warn("Could not apply death to tracked entity: {}", e.getMessage());
+				}
+			}
+			state.appliedDeath = true;
+		} else if (!state.deathPending && state.appliedDeath) {
+			// Revived/respawned (deathPending cleared on Add/Respawn/attributes):
+			// stop the fall. Health is only restored when nothing else did.
+			try {
+				living.deathTime = 0;
+				if (living.getHealth() <= 0.0f) {
+					living.setHealth(living.getMaxHealth());
+				}
+			} catch (RuntimeException e) {
+				if (logFirst("reviveApplyFail")) {
+					BeLink.LOGGER.debug("Could not revive tracked entity health: {}", e.getMessage());
+				}
+			}
+			state.appliedDeath = false;
+		}
+	}
+
+	private static void applyHurtFlash(LivingEntity living) {
+		living.hurtDuration = 10;
+		living.hurtTime = living.hurtDuration;
 	}
 
 	@Override
@@ -597,6 +749,11 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 		if (logFirst("attributes")) {
 			BeLink.LOGGER.info("UpdateAttributes health={} for runtime {}", value, packet.getRuntimeEntityId());
 		}
+		synchronized (state) {
+			// Keep death visuals in sync when health arrives without an
+			// EntityEvent DEATH (and vice versa): health>0 revives, 0 kills.
+			state.deathPending = value <= 0.0f;
+		}
 		runOnRender(() -> {
 			Entity entity = state.entity;
 			if (entity instanceof LivingEntity living) {
@@ -650,8 +807,11 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 			return;
 		}
 		Vector3f pos = packet.getPosition();
-		if (pos != null) {
-			synchronized (state) {
+		synchronized (state) {
+			// A respawn revives the entity: clear any pending death so
+			// applyState restores health/deathTime via applyPendingDamageVisuals.
+			state.deathPending = false;
+			if (pos != null) {
 				state.x = pos.getX();
 				state.y = pos.getY();
 				state.z = pos.getZ();
@@ -756,6 +916,10 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 					runtimeByJavaId.remove(entity.getId(), state.runtimeId);
 					state.entity = null;
 				}
+			} else {
+				// Backstop for hurt/death events that arrived without a
+				// movement/metadata packet to piggyback on.
+				applyPendingDamageVisuals(state);
 			}
 		}
 	}
@@ -828,6 +992,7 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 				state.metadataDirty = false;
 			}
 		}
+		applyPendingDamageVisuals(state);
 		if (entity instanceof LivingEntity living) {
 			if (state.handDirty) {
 				ItemStack hand = state.handItem;
@@ -973,6 +1138,13 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 		}
 		if (Boolean.TRUE.equals(snapshot.nametagAlwaysShow())) {
 			entity.setCustomNameVisible(true);
+		}
+		// One-shot hurt trigger (see MetadataSnapshot.mergedWith): any positive
+		// remaining-ticks value replays the full 10-tick flash. LivingEntities
+		// only (boats/minecarts also carry this key but have no hurtTime).
+		Integer hurtTicks = snapshot.hurtTicks();
+		if (hurtTicks != null && hurtTicks > 0 && entity instanceof LivingEntity living) {
+			applyHurtFlash(living);
 		}
 		Float scale = snapshot.scale();
 		if (scale != null && scale > 0.0f && entity instanceof LivingEntity living) {
