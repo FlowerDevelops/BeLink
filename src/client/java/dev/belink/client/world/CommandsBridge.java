@@ -61,6 +61,49 @@ public final class CommandsBridge implements BedrockConnectionManager.Listener {
 		if (!installViaPacket(listener, new CommandDispatcher<>())) {
 			setSuggestionBox(listener, SuggestionBox.EMPTY);
 		}
+		initFabricClientDispatcher(listener);
+	}
+
+	/**
+	 * Fabric API's client-command mixin initializes its
+	 * {@code ClientCommandInternals.activeDispatcher} only from its
+	 * handleLogin injection, which our fake listener never runs — leaving
+	 * it null so every {@code sendCommand} NPEs inside Fabric before the
+	 * packet can reach the discard connection. Mirror that initialization
+	 * (empty dispatcher + finalizeInit) reflectively at world creation.
+	 */
+	private static void initFabricClientDispatcher(ClientPacketListener listener) {
+		try {
+			Class<?> internals = Class.forName("net.fabricmc.fabric.impl.command.client.ClientCommandInternals");
+			CommandDispatcher<?> dispatcher = new CommandDispatcher<>();
+			internals.getMethod("setActiveDispatcher", CommandDispatcher.class)
+				.invoke(null, dispatcher);
+			Object provider = getFieldValue(listener, "suggestionsProvider");
+			if (provider != null) {
+				Class<?> sourceType = Class.forName(
+					"net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource");
+				internals.getMethod("finalizeInit", sourceType).invoke(null, provider);
+			}
+			BeLink.LOGGER.info("Initialized Fabric client command dispatcher for bridge world");
+		} catch (ReflectiveOperationException | LinkageError e) {
+			BeLink.LOGGER.warn("Could not initialize Fabric client command dispatcher: {}", e.getMessage());
+		}
+	}
+
+	private static Object getFieldValue(Object target, String fieldName) {
+		Class<?> cls = target.getClass();
+		while (cls != null) {
+			try {
+				Field field = cls.getDeclaredField(fieldName);
+				field.setAccessible(true);
+				return field.get(target);
+			} catch (NoSuchFieldException e) {
+				cls = cls.getSuperclass();
+			} catch (ReflectiveOperationException e) {
+				return null;
+			}
+		}
+		return null;
 	}
 
 	/** Feeds a synthetic commands packet through the listener's own handler. */
