@@ -32,6 +32,15 @@ import org.cloudburstmc.protocol.bedrock.packet.ResourcePacksInfoPacket;
 import org.cloudburstmc.protocol.bedrock.packet.ServerToClientHandshakePacket;
 import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket;
 import org.cloudburstmc.protocol.bedrock.packet.ItemComponentPacket;
+import org.cloudburstmc.protocol.bedrock.packet.InventoryContentPacket;
+import org.cloudburstmc.protocol.bedrock.packet.InventorySlotPacket;
+import org.cloudburstmc.protocol.bedrock.packet.MobEquipmentPacket;
+import org.cloudburstmc.protocol.bedrock.packet.MobArmorEquipmentPacket;
+import org.cloudburstmc.protocol.bedrock.packet.PlayerHotbarPacket;
+import org.cloudburstmc.protocol.bedrock.packet.MovePlayerPacket;
+import org.cloudburstmc.protocol.bedrock.packet.CorrectPlayerMovePredictionPacket;
+import org.cloudburstmc.protocol.bedrock.packet.SetEntityMotionPacket;
+import org.cloudburstmc.protocol.bedrock.data.EncodingSettings;
 import org.cloudburstmc.protocol.bedrock.data.definitions.BlockDefinition;
 import org.cloudburstmc.protocol.bedrock.data.definitions.ItemDefinition;
 import org.cloudburstmc.protocol.common.DefinitionRegistry;
@@ -70,6 +79,30 @@ public final class BedrockConnectionManager {
 		}
 
 		default void onSubChunkPacket(org.cloudburstmc.protocol.bedrock.packet.SubChunkPacket packet) {
+		}
+
+		default void onMovePlayer(MovePlayerPacket packet) {
+		}
+
+		default void onCorrectPlayerMovePrediction(CorrectPlayerMovePredictionPacket packet) {
+		}
+
+		default void onSetEntityMotion(SetEntityMotionPacket packet) {
+		}
+
+		default void onInventoryContent(InventoryContentPacket packet) {
+		}
+
+		default void onInventorySlot(InventorySlotPacket packet) {
+		}
+
+		default void onMobEquipment(MobEquipmentPacket packet) {
+		}
+
+		default void onMobArmorEquipment(MobArmorEquipmentPacket packet) {
+		}
+
+		default void onPlayerHotbar(PlayerHotbarPacket packet) {
 		}
 
 		default void onDisconnect(String reason) {
@@ -317,6 +350,15 @@ public final class BedrockConnectionManager {
 
 		void bind(BedrockSession session) {
 			this.boundSession = session;
+			// The codec helper defaults to a 1536-element list limit, which
+			// drops ItemComponentPacket (2612 items) and CreativeContent on
+			// big servers; without item definitions, inventory items can't
+			// be resolved to identifiers. CLIENT settings allow 10240.
+			try {
+				session.getPeer().getCodecHelper().setEncodingSettings(EncodingSettings.CLIENT);
+			} catch (RuntimeException e) {
+				BeLink.LOGGER.warn("Could not raise codec list limit: {}", e.getMessage());
+			}
 		}
 
 		/**
@@ -587,6 +629,66 @@ public final class BedrockConnectionManager {
 					BeLink.LOGGER.warn("SubChunk listener failed: {}", e.getMessage());
 				}
 			}
+			return PacketSignal.HANDLED;
+		}
+
+		private void notifyListener(Runnable action) {
+			Listener l = listener;
+			if (l == null) {
+				return;
+			}
+			try {
+				action.run();
+			} catch (RuntimeException e) {
+				BeLink.LOGGER.warn("Listener failed: {}", e.getMessage());
+			}
+		}
+
+		@Override
+		public PacketSignal handle(MovePlayerPacket packet) {
+			notifyListener(() -> listener.onMovePlayer(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(CorrectPlayerMovePredictionPacket packet) {
+			notifyListener(() -> listener.onCorrectPlayerMovePrediction(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(SetEntityMotionPacket packet) {
+			notifyListener(() -> listener.onSetEntityMotion(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(InventoryContentPacket packet) {
+			notifyListener(() -> listener.onInventoryContent(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(InventorySlotPacket packet) {
+			notifyListener(() -> listener.onInventorySlot(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(MobEquipmentPacket packet) {
+			notifyListener(() -> listener.onMobEquipment(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(MobArmorEquipmentPacket packet) {
+			notifyListener(() -> listener.onMobArmorEquipment(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(PlayerHotbarPacket packet) {
+			notifyListener(() -> listener.onPlayerHotbar(packet));
 			return PacketSignal.HANDLED;
 		}
 

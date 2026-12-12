@@ -64,11 +64,23 @@ import org.cloudburstmc.protocol.bedrock.data.InputInteractionModel;
 import org.cloudburstmc.protocol.bedrock.data.InputMode;
 import org.cloudburstmc.protocol.bedrock.data.SubChunkData;
 import org.cloudburstmc.protocol.bedrock.data.SubChunkRequestResult;
+import org.cloudburstmc.protocol.bedrock.packet.CorrectPlayerMovePredictionPacket;
+import org.cloudburstmc.protocol.bedrock.packet.InventoryContentPacket;
+import org.cloudburstmc.protocol.bedrock.packet.InventorySlotPacket;
 import org.cloudburstmc.protocol.bedrock.packet.LevelChunkPacket;
+import org.cloudburstmc.protocol.bedrock.packet.MobArmorEquipmentPacket;
+import org.cloudburstmc.protocol.bedrock.packet.MobEquipmentPacket;
+import org.cloudburstmc.protocol.bedrock.packet.MovePlayerPacket;
 import org.cloudburstmc.protocol.bedrock.packet.PlayerAuthInputPacket;
+import org.cloudburstmc.protocol.bedrock.packet.PlayerHotbarPacket;
+import org.cloudburstmc.protocol.bedrock.packet.SetEntityMotionPacket;
 import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket;
 import org.cloudburstmc.protocol.bedrock.packet.SubChunkPacket;
 import org.cloudburstmc.protocol.bedrock.packet.SubChunkRequestPacket;
+import org.cloudburstmc.protocol.bedrock.data.PlayerAuthInputData;
+import org.cloudburstmc.protocol.bedrock.data.inventory.ContainerSlotType;
+import org.cloudburstmc.protocol.bedrock.data.inventory.FullContainerName;
+import org.cloudburstmc.protocol.bedrock.data.inventory.ItemData;
 import org.jspecify.annotations.Nullable;
 
 import java.util.Arrays;
@@ -158,6 +170,17 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private volatile boolean loggedMovementSent;
 	private volatile long runtimeEntityId;
 	private volatile boolean sentInitialized;
+
+	// Server movement authority: teleports must be acknowledged with
+	// HANDLE_TELEPORT on subsequent auth-input packets or the server
+	// ignores our movement entirely.
+	private volatile int teleportAckPackets;
+	private volatile double[] pendingTeleport;
+	private boolean wasSprinting;
+	private boolean wasSneaking;
+	private boolean wasSwimming;
+	private final java.util.concurrent.atomic.AtomicInteger correctionLogs = new java.util.concurrent.atomic.AtomicInteger();
+	private final java.util.concurrent.atomic.AtomicInteger inventoryLogs = new java.util.concurrent.atomic.AtomicInteger();
 
 	private BedrockConnectionManager manager;
 
@@ -402,6 +425,272 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		}
 	}
 
+	// --- Movement authority (Netty threads; applied on render thread) ----------
+
+	@Override
+	public void onMovePlayer(MovePlayerPacket packet) {
+		if (packet.getRuntimeEntityId() != runtimeEntityId || packet.getPosition() == null) {
+			return;
+		}
+		Vector3f pos = packet.getPosition();
+		Vector3f rot = packet.getRotation();
+		float pitch = rot != null ? rot.getX() : 0.0f;
+		float yaw = rot != null ? rot.getY() : 0.0f;
+		boolean teleport = packet.getMode() == MovePlayerPacket.Mode.TELEPORT;
+		if (teleport) {
+			pendingTeleport = new double[]{pos.getX(), pos.getY(), pos.getZ(), yaw, pitch};
+			teleportAckPackets = 20;
+			if (correctionLogs.incrementAndGet() <= 5) {
+				BeLink.LOGGER.info("Server teleport to ({}, {}, {}) yaw={} pitch={} tick={}",
+					pos.getX(), pos.getY(), pos.getZ(), yaw, pitch, packet.getTick());
+			}
+		}
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null) {
+			return;
+		}
+		double x = pos.getX(), y = pos.getY(), z = pos.getZ();
+		mc.execute(() -> applyServerMove(x, y, z, yaw, pitch, teleport));
+	}
+
+	private void applyServerMove(double x, double y, double z, float yaw, float pitch, boolean teleport) {
+		LocalPlayer p = player;
+		if (p == null || ownedLevel == null) {
+			return;
+		}
+		if (teleport) {
+			p.teleportTo(x, y, z);
+			p.setYRot(yaw);
+			p.setXRot(pitch);
+			p.setDeltaMovement(net.minecraft.world.phys.Vec3.ZERO);
+			p.resetPos();
+			return;
+		}
+		// Normal-mode self moves are only corrections worth applying when
+		// local prediction has drifted well away from the authoritative
+		// position; otherwise they'd fight every tick of local physics.
+		double dx = p.getX() - x, dy = p.getY() - y, dz = p.getZ() - z;
+		if (dx * dx + dy * dy + dz * dz > 1.0) {
+			p.teleportTo(x, y, z);
+			p.setYRot(yaw);
+			p.setXRot(pitch);
+			p.resetPos();
+		}
+	}
+
+	@Override
+	public void onCorrectPlayerMovePrediction(CorrectPlayerMovePredictionPacket packet) {
+		Vector3f pos = packet.getPosition();
+		if (pos == null) {
+			return;
+		}
+		Vector3f delta = packet.getDelta();
+		double x = pos.getX(), y = pos.getY(), z = pos.getZ();
+		float dx = delta != null ? delta.getX() : 0.0f;
+		float dy = delta != null ? delta.getY() : 0.0f;
+		float dz = delta != null ? delta.getZ() : 0.0f;
+		boolean onGround = packet.isOnGround();
+		long tick = packet.getTick();
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null) {
+			return;
+		}
+		mc.execute(() -> {
+			LocalPlayer p = player;
+			if (p == null || ownedLevel == null) {
+				return;
+			}
+			double dist = p.position().distanceTo(new net.minecraft.world.phys.Vec3(x, y, z));
+			if (correctionLogs.incrementAndGet() <= 5) {
+				BeLink.LOGGER.info("Movement correction to ({}, {}, {}) tick={} drift={}",
+					x, y, z, tick, dist);
+			}
+			p.teleportTo(x, y, z);
+			p.setDeltaMovement(dx, dy, dz);
+			p.setOnGround(onGround);
+			p.resetPos();
+		});
+	}
+
+	@Override
+	public void onSetEntityMotion(SetEntityMotionPacket packet) {
+		if (packet.getRuntimeEntityId() != runtimeEntityId || packet.getMotion() == null) {
+			return;
+		}
+		Vector3f motion = packet.getMotion();
+		float mx = motion.getX(), my = motion.getY(), mz = motion.getZ();
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null) {
+			mc.execute(() -> {
+				LocalPlayer p = player;
+				if (p != null && ownedLevel != null) {
+					p.setDeltaMovement(mx, my, mz);
+				}
+			});
+		}
+	}
+
+	// --- Inventory (Netty threads translate; render thread applies) ------------
+
+	@Override
+	public void onInventoryContent(InventoryContentPacket packet) {
+		java.util.List<ItemData> contents = packet.getContents();
+		if (contents == null) {
+			return;
+		}
+		java.util.List<net.minecraft.world.item.ItemStack> stacks = new java.util.ArrayList<>(contents.size());
+		int nonEmpty = 0;
+		for (ItemData data : contents) {
+			net.minecraft.world.item.ItemStack stack = ItemTranslator.translate(data);
+			stacks.add(stack);
+			if (!stack.isEmpty()) {
+				nonEmpty++;
+			}
+		}
+		if (inventoryLogs.incrementAndGet() <= 5) {
+			StringBuilder sample = new StringBuilder();
+			for (int i = 0; i < stacks.size() && sample.length() < 160; i++) {
+				if (!stacks.get(i).isEmpty()) {
+					sample.append(i).append(':').append(stacks.get(i).getItem()).append(" x").append(stacks.get(i).getCount()).append(' ');
+				}
+			}
+			BeLink.LOGGER.info("InventoryContent container={} name={} slots={} nonEmpty={} {}",
+				packet.getContainerId(), packet.getContainerNameData(), stacks.size(), nonEmpty, sample);
+		}
+		int containerId = packet.getContainerId();
+		FullContainerName containerName = packet.getContainerNameData();
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null) {
+			mc.execute(() -> applyInventoryContent(containerId, containerName, stacks));
+		}
+	}
+
+	@Override
+	public void onInventorySlot(InventorySlotPacket packet) {
+		net.minecraft.world.item.ItemStack stack = ItemTranslator.translate(packet.getItem());
+		int containerId = packet.getContainerId();
+		int slot = packet.getSlot();
+		FullContainerName containerName = packet.getContainerNameData();
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null) {
+			mc.execute(() -> applyInventorySlot(containerId, containerName, slot, stack));
+		}
+	}
+
+	@Override
+	public void onMobEquipment(MobEquipmentPacket packet) {
+		if (packet.getRuntimeEntityId() != runtimeEntityId) {
+			return;
+		}
+		int hotbarSlot = packet.getHotbarSlot();
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null && hotbarSlot >= 0 && hotbarSlot <= 8) {
+			mc.execute(() -> {
+				LocalPlayer p = player;
+				if (p != null && ownedLevel != null) {
+					p.getInventory().setSelectedSlot(hotbarSlot);
+				}
+			});
+		}
+	}
+
+	@Override
+	public void onPlayerHotbar(PlayerHotbarPacket packet) {
+		if (!packet.isSelectHotbarSlot()) {
+			return;
+		}
+		int selected = packet.getSelectedHotbarSlot();
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null && selected >= 0 && selected <= 8) {
+			mc.execute(() -> {
+				LocalPlayer p = player;
+				if (p != null && ownedLevel != null) {
+					p.getInventory().setSelectedSlot(selected);
+				}
+			});
+		}
+	}
+
+	@Override
+	public void onMobArmorEquipment(MobArmorEquipmentPacket packet) {
+		if (packet.getRuntimeEntityId() != runtimeEntityId) {
+			return;
+		}
+		net.minecraft.world.item.ItemStack helmet = ItemTranslator.translate(packet.getHelmet());
+		net.minecraft.world.item.ItemStack chest = ItemTranslator.translate(packet.getChestplate());
+		net.minecraft.world.item.ItemStack legs = ItemTranslator.translate(packet.getLeggings());
+		net.minecraft.world.item.ItemStack boots = ItemTranslator.translate(packet.getBoots());
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null) {
+			mc.execute(() -> {
+				LocalPlayer p = player;
+				if (p == null || ownedLevel == null) {
+					return;
+				}
+				var inventory = p.getInventory();
+				inventory.setItem(39, helmet);
+				inventory.setItem(38, chest);
+				inventory.setItem(37, legs);
+				inventory.setItem(36, boots);
+			});
+		}
+	}
+
+	/** Maps a Bedrock container+slot to a Java player-inventory slot, or -1. */
+	private static int javaSlotFor(int containerId, FullContainerName containerName, int slot) {
+		ContainerSlotType named = containerName != null ? containerName.getContainer() : null;
+		if (named == ContainerSlotType.ARMOR || containerId == 120) {
+			return switch (slot) {
+				case 0 -> 39; // helmet
+				case 1 -> 38; // chestplate
+				case 2 -> 37; // leggings
+				case 3 -> 36; // boots
+				default -> -1;
+			};
+		}
+		if (named == ContainerSlotType.OFFHAND || containerId == 119) {
+			return slot == 0 ? 40 : -1;
+		}
+		if (named == ContainerSlotType.INVENTORY) {
+			// Named inventory UI container: main-grid slots only (Java 9..35).
+			return slot >= 0 && slot <= 26 ? 9 + slot : -1;
+		}
+		if (named == ContainerSlotType.HOTBAR) {
+			return slot >= 0 && slot <= 8 ? slot : -1;
+		}
+		if (named == ContainerSlotType.HOTBAR_AND_INVENTORY || containerId == 0) {
+			return slot >= 0 && slot <= 35 ? slot : -1;
+		}
+		return -1;
+	}
+
+	private void applyInventoryContent(int containerId, FullContainerName containerName,
+		java.util.List<net.minecraft.world.item.ItemStack> stacks) {
+		LocalPlayer p = player;
+		if (p == null || ownedLevel == null) {
+			return;
+		}
+		var inventory = p.getInventory();
+		for (int slot = 0; slot < stacks.size(); slot++) {
+			int javaSlot = javaSlotFor(containerId, containerName, slot);
+			if (javaSlot >= 0) {
+				inventory.setItem(javaSlot, stacks.get(slot));
+			}
+		}
+	}
+
+	private void applyInventorySlot(int containerId, FullContainerName containerName, int slot,
+		net.minecraft.world.item.ItemStack stack) {
+		LocalPlayer p = player;
+		if (p == null || ownedLevel == null) {
+			return;
+		}
+		int javaSlot = javaSlotFor(containerId, containerName, slot);
+		if (javaSlot >= 0) {
+			p.getInventory().setItem(javaSlot, stack);
+		}
+	}
+
 	@Override
 	public void onDisconnect(String reason) {
 		Minecraft mc = Minecraft.getInstance();
@@ -497,6 +786,16 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		// StartGame rotation is (pitch, yaw).
 		newPlayer.setXRot(rotX);
 		newPlayer.setYRot(rotY);
+		// A server teleport may have arrived before the player existed;
+		// it supersedes the StartGame spawn position.
+		double[] teleportTarget = pendingTeleport;
+		if (teleportTarget != null) {
+			newPlayer.teleportTo(teleportTarget[0], teleportTarget[1], teleportTarget[2]);
+			newPlayer.setYRot((float) teleportTarget[3]);
+			newPlayer.setXRot((float) teleportTarget[4]);
+			newPlayer.setDeltaMovement(net.minecraft.world.phys.Vec3.ZERO);
+			newPlayer.resetPos();
+		}
 		mc.gameMode.setLocalMode(gameType, null);
 		mc.options.setServerRenderDistance(8);
 		this.player = newPlayer;
@@ -919,16 +1218,84 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		flushStalePartials();
 		PlayerAuthInputPacket packet = new PlayerAuthInputPacket();
 		packet.setPosition(Vector3f.from((float) p.getX(), (float) p.getY(), (float) p.getZ()));
-		packet.setRotation(Vector3f.from(p.getXRot(), p.getYRot(), 0.0f));
+		// Rotation is (pitch, yaw, headYaw).
+		packet.setRotation(Vector3f.from(p.getXRot(), p.getYRot(), p.getYRot()));
 		var delta = p.getDeltaMovement();
 		packet.setDelta(Vector3f.from((float) delta.x, (float) delta.y, (float) delta.z));
-		packet.setMotion(Vector2f.from(0.0f, 0.0f));
+
+		// Input flags/vectors from the live Java input state. Bedrock
+		// convention: raw move X is positive for left, Y positive forward.
+		var keys = p.input != null ? p.input.keyPresses : null;
+		boolean forward = keys != null && keys.forward();
+		boolean backward = keys != null && keys.backward();
+		boolean left = keys != null && keys.left();
+		boolean right = keys != null && keys.right();
+		boolean jump = keys != null && keys.jump();
+		boolean sneak = keys != null && keys.shift();
+		float strafe = (left ? 1.0f : 0.0f) - (right ? 1.0f : 0.0f);
+		float forwardMove = (forward ? 1.0f : 0.0f) - (backward ? 1.0f : 0.0f);
+		packet.setMotion(Vector2f.from(strafe, forwardMove));
 		packet.setAnalogMoveVector(Vector2f.from(0.0f, 0.0f));
-		packet.setRawMoveVector(Vector2f.from(0.0f, 0.0f));
-		packet.setInteractRotation(Vector2f.from(0.0f, 0.0f));
+		packet.setRawMoveVector(Vector2f.from(strafe, forwardMove));
+		packet.setInteractRotation(Vector2f.from(p.getXRot(), p.getYRot()));
 		packet.setVehicleRotation(Vector2f.from(0.0f, 0.0f));
-		packet.setCameraOrientation(Vector3f.from(p.getXRot(), p.getYRot(), 0.0f));
+		var look = p.getLookAngle();
+		packet.setCameraOrientation(Vector3f.from((float) look.x, (float) look.y, (float) look.z));
 		packet.setVrGazeDirection(Vector3f.ZERO);
+
+		java.util.Set<PlayerAuthInputData> inputData = java.util.EnumSet.noneOf(PlayerAuthInputData.class);
+		if (forward && left) {
+			inputData.add(PlayerAuthInputData.UP_LEFT);
+		} else if (forward && right) {
+			inputData.add(PlayerAuthInputData.UP_RIGHT);
+		} else if (backward && left) {
+			inputData.add(PlayerAuthInputData.DOWN_LEFT);
+		} else if (backward && right) {
+			inputData.add(PlayerAuthInputData.DOWN_RIGHT);
+		} else {
+			if (forward) inputData.add(PlayerAuthInputData.UP);
+			if (backward) inputData.add(PlayerAuthInputData.DOWN);
+			if (left) inputData.add(PlayerAuthInputData.LEFT);
+			if (right) inputData.add(PlayerAuthInputData.RIGHT);
+		}
+		if (jump) {
+			inputData.add(PlayerAuthInputData.JUMPING);
+		}
+		boolean sprinting = p.isSprinting();
+		if (sprinting) {
+			inputData.add(PlayerAuthInputData.SPRINTING);
+		}
+		if (sprinting && !wasSprinting) {
+			inputData.add(PlayerAuthInputData.START_SPRINTING);
+		}
+		if (!sprinting && wasSprinting) {
+			inputData.add(PlayerAuthInputData.STOP_SPRINTING);
+		}
+		wasSprinting = sprinting;
+		if (sneak) {
+			inputData.add(PlayerAuthInputData.SNEAKING);
+		}
+		if (sneak && !wasSneaking) {
+			inputData.add(PlayerAuthInputData.START_SNEAKING);
+		}
+		if (!sneak && wasSneaking) {
+			inputData.add(PlayerAuthInputData.STOP_SNEAKING);
+		}
+		wasSneaking = sneak;
+		boolean swimming = p.isSwimming();
+		if (swimming && !wasSwimming) {
+			inputData.add(PlayerAuthInputData.START_SWIMMING);
+		}
+		if (!swimming && wasSwimming) {
+			inputData.add(PlayerAuthInputData.STOP_SWIMMING);
+		}
+		wasSwimming = swimming;
+		if (teleportAckPackets > 0) {
+			inputData.add(PlayerAuthInputData.HANDLE_TELEPORT);
+			teleportAckPackets--;
+		}
+		// PlayerAuthInputData flags live in the packet's mutable set.
+		packet.getInputData().addAll(inputData);
 		packet.setInputMode(InputMode.MOUSE);
 		packet.setPlayMode(ClientPlayMode.NORMAL);
 		packet.setInputInteractionModel(InputInteractionModel.CLASSIC);
@@ -989,6 +1356,11 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		partialChunks.clear();
 		requestedShells.clear();
 		completedBeforeWorld.clear();
+		teleportAckPackets = 0;
+		pendingTeleport = null;
+		wasSprinting = false;
+		wasSneaking = false;
+		wasSwimming = false;
 		if (ownedLevel == null) {
 			return;
 		}
