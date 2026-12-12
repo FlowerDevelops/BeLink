@@ -67,6 +67,7 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 
 	/** Latch so the death transition sends exactly one respawn request. Render-thread mutated. */
 	private volatile boolean respawnRequested;
+	private volatile long respawnRequestedAtMillis;
 	private volatile PlayerPermission lastPlayerPermission;
 	private volatile AdventureSnapshot lastAdventureSettings;
 
@@ -87,6 +88,39 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 
 	public PlayerStateBridge(BedrockConnectionManager manager) {
 		this.manager = manager;
+		// Retry hook: if a respawn request was lost (or health-0 arrived via
+		// a path that missed the latch), re-send periodically while dead so
+		// the player can never wedge on the death screen.
+		net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.END_CLIENT_TICK
+			.register(client -> requestRespawnIfDead());
+	}
+
+	// --- SetHealth (PNX/BDS also send health here, not only via attributes) -----
+
+	@Override
+	public void onSetHealth(org.cloudburstmc.protocol.bedrock.packet.SetHealthPacket packet) {
+		try {
+			if (packet == null) {
+				return;
+			}
+			int health = packet.getHealth();
+			executeOnRender("setHealth", mc -> {
+				LocalPlayer player = mc.player;
+				if (player == null) {
+					return;
+				}
+				float clamped = Math.max(0.0F, Math.min((float) health, player.getMaxHealth()));
+				player.setHealth(clamped);
+				if (clamped > 0.0F) {
+					respawnRequested = false;
+					closeDeathScreen(mc);
+				} else {
+					requestRespawnAfterApply(player, 0L);
+				}
+			});
+		} catch (RuntimeException e) {
+			warnOnce("onSetHealth", e);
+		}
 	}
 
 	// --- Attributes (health / hunger / saturation / XP / movement) ------------
@@ -525,10 +559,11 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 			abilities.flying = false;
 		}
 		if (wasDead) {
-			// Attributes will re-send full health shortly; this only clears
-			// the local dead state so the (absent) death handling and HUD
-			// do not stay stuck at zero in the meantime.
+			// Attributes/SetHealth will re-send full health shortly; this
+			// only clears the local dead state so the death handling and
+			// HUD do not stay stuck at zero in the meantime.
 			player.setHealth(player.getMaxHealth());
+			player.deathTime = 0;
 		}
 		player.resetPos();
 		respawnRequested = false;
@@ -550,19 +585,27 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 	public void requestRespawnIfDead() {
 		executeOnRender("requestRespawn", mc -> {
 			LocalPlayer player = mc.player;
-			if (player == null || player.getHealth() > 0.0F || respawnRequested) {
+			if (player == null || player.getHealth() > 0.0F) {
+				return;
+			}
+			long now = System.currentTimeMillis();
+			// Retry every 5s while dead: a lost first request must not wedge.
+			if (respawnRequested && now - respawnRequestedAtMillis < 5000) {
 				return;
 			}
 			respawnRequested = true;
+			respawnRequestedAtMillis = now;
 			sendClientReadyRespawn(player);
 		});
 	}
 
 	private void requestRespawnAfterApply(LocalPlayer player, long runtimeEntityId) {
-		if (respawnRequested) {
+		long now = System.currentTimeMillis();
+		if (respawnRequested && now - respawnRequestedAtMillis < 5000) {
 			return;
 		}
 		respawnRequested = true;
+		respawnRequestedAtMillis = now;
 		BeLink.LOGGER.warn("Local player health reached 0 (runtimeEntityId={}); requesting Bedrock respawn (auto-respawn v1, no death screen in bridge)",
 			runtimeEntityId);
 		sendClientReadyRespawn(player);

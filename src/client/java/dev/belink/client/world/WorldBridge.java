@@ -1863,6 +1863,11 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			return;
 		}
 		flushStalePartials();
+		// Belt-and-braces: never leave a stale death screen up once alive.
+		if (client.gui != null && client.gui.screen() instanceof net.minecraft.client.gui.screens.DeathScreen
+			&& p.getHealth() > 0.0F) {
+			client.gui.setScreen(null);
+		}
 		if (authTick % 100 == 0) {
 			var currentDelta = p.getDeltaMovement();
 			BeLink.LOGGER.info("Movement diag tick={} pos=({},{},{}) delta=({},{},{}) onGround={} ticking={} sprint={} teleportAck={} eyeOffset={}",
