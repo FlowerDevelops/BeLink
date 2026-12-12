@@ -1,8 +1,8 @@
 package dev.belink.client.world;
 
 import com.mojang.brigadier.CommandDispatcher;
-import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import net.minecraft.commands.arguments.StringArgument;
 import dev.belink.BeLink;
 import dev.belink.net.BedrockConnectionManager;
 import net.minecraft.client.Minecraft;
@@ -180,7 +180,7 @@ public final class CommandsBridge implements BedrockConnectionManager.Listener {
 				dispatcher.register(LiteralArgumentBuilder.<SuggestionContext>literal(name)
 					.executes(ctx -> 0)
 					.then(com.mojang.brigadier.builder.RequiredArgumentBuilder
-						.<SuggestionContext, String>argument("args", StringArgumentType.greedyString())
+						.<SuggestionContext, String>argument("args", StringArgument.greedyString())
 						.executes(ctx -> 0)));
 			} catch (RuntimeException ignored) {
 				// Duplicate/invalid literal names are skipped.
