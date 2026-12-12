@@ -50,8 +50,8 @@ public final class BeLinkClient implements ClientModInitializer {
 		// bottom-left, clear of the vanilla buttons.
 		ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) -> {
 			if (screen instanceof TitleScreen || screen instanceof JoinMultiplayerScreen) {
-				OreButton button = new OreButton(8, scaledHeight - 24, 92, 20,
-					Component.literal("BeLink"), OreButton.Variant.PRIMARY, BeLinkScreen.LOGO_ID,
+				OreButton button = new OreButton(8, scaledHeight - 24, 80, 20,
+					Component.literal("BeLink"), OreButton.Variant.PRIMARY,
 					() -> client.setScreenAndShow(new BeLinkScreen(screen)));
 				Screens.getWidgets(screen).add(button);
 			}
