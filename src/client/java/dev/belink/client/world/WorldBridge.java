@@ -622,10 +622,10 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			// (like the vanilla client), at the server-granted radius.
 			int pubChunkX = p.blockPosition().getX() >> 4;
 			int pubChunkZ = p.blockPosition().getZ() >> 4;
-			// Conservative default: servers that never answer
-			// ChunkRadiusUpdated still accept a small publisher radius,
-			// while an oversized one gets the connection dropped.
-			int pubRadius = mgr.getChunkRadius() > 0 ? mgr.getChunkRadius() : 4;
+			// Publisher radius is in BLOCKS (servers send chunkRadius << 4);
+			// a radius of a few blocks computes to a zero-chunk view on
+			// some servers and gets the connection dropped.
+			int pubRadius = (mgr.getChunkRadius() > 0 ? mgr.getChunkRadius() : 4) << 4;
 			if (pubChunkX != lastPublisherChunkX || pubChunkZ != lastPublisherChunkZ || pubRadius != lastPublisherRadius) {
 				lastPublisherChunkX = pubChunkX;
 				lastPublisherChunkZ = pubChunkZ;
