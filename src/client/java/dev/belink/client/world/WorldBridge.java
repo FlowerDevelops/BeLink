@@ -152,6 +152,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private volatile int spawnChunkX = Integer.MIN_VALUE;
 	private volatile int spawnChunkZ = Integer.MIN_VALUE;
 	private final java.util.concurrent.atomic.AtomicInteger builtChunkLogs = new java.util.concurrent.atomic.AtomicInteger();
+	private final java.util.concurrent.atomic.AtomicInteger buildFailureLogs = new java.util.concurrent.atomic.AtomicInteger();
 	private final java.util.concurrent.atomic.AtomicInteger installedChunkLogs = new java.util.concurrent.atomic.AtomicInteger();
 	private final java.util.concurrent.atomic.AtomicBoolean loggedFirstDecoded = new java.util.concurrent.atomic.AtomicBoolean();
 	private volatile boolean loggedMovementSent;
@@ -245,7 +246,11 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		try {
 			tempChunk = buildChunk(level, decoded);
 		} catch (RuntimeException e) {
-			BeLink.LOGGER.warn("Could not build Bedrock chunk {} {}: {}", x, z, e.getMessage());
+			if (buildFailureLogs.incrementAndGet() <= 3) {
+				BeLink.LOGGER.warn("Could not build Bedrock chunk {} {}", x, z, e);
+			} else {
+				BeLink.LOGGER.warn("Could not build Bedrock chunk {} {}: {}", x, z, e.getMessage());
+			}
 			return;
 		}
 		Minecraft mc = Minecraft.getInstance();
@@ -430,6 +435,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		}
 		teardownLevelOnly();
 		builtChunkLogs.set(0);
+		buildFailureLogs.set(0);
 		installedChunkLogs.set(0);
 		loggedFirstDecoded.set(false);
 		sentInitialized = false;
@@ -705,8 +711,37 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			});
 			dataComponentsBound = true;
 			BeLink.LOGGER.info("Bound vanilla data components for Bedrock world ({} registries)", applied.get());
+			return;
 		} catch (RuntimeException e) {
-			BeLink.LOGGER.warn("Could not bind data components (inventory may fail): {}", e.getMessage());
+			// The full initializer pass needs server-synced datapack
+			// registries (dispense behavior, jukebox songs, ...) that the
+			// bare client context lacks. Fall back to binding an empty
+			// component map on every still-unbound item holder so that
+			// ItemStack construction (inventory, recipe book) works; a
+			// later real Java login rebinds proper components.
+			BeLink.LOGGER.warn("Full data-component binding unavailable ({}); binding empty item components", e.getMessage());
+		}
+		ensureItemComponentsBound();
+	}
+
+	private static void ensureItemComponentsBound() {
+		try {
+			var field = Holder.Reference.class.getDeclaredField("components");
+			field.setAccessible(true);
+			java.util.concurrent.atomic.AtomicInteger bound = new java.util.concurrent.atomic.AtomicInteger();
+			BuiltInRegistries.ITEM.listElements().forEach(ref -> {
+				try {
+					if (field.get(ref) == null) {
+						field.set(ref, net.minecraft.core.component.DataComponentMap.EMPTY);
+						bound.incrementAndGet();
+					}
+				} catch (ReflectiveOperationException ignored) {
+				}
+			});
+			dataComponentsBound = true;
+			BeLink.LOGGER.info("Bound empty data components on {} item holders", bound.get());
+		} catch (ReflectiveOperationException e) {
+			BeLink.LOGGER.warn("Could not bind item data components (inventory may fail): {}", e.getMessage());
 		}
 	}
 
@@ -788,13 +823,17 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		int baseZ = decoded.chunkZ() * 16;
 		int nonAir = 0;
 		int unknown = 0;
+		int minSectionY = level.getMinSectionY();
+		int maxSectionY = level.getMaxSectionY();
 		for (SubChunkDecoder.DecodedSubChunk sub : decoded.subChunks()) {
+			if (sub.sectionY() < minSectionY || sub.sectionY() > maxSectionY) {
+				continue;
+			}
 			int sectionBaseY = sub.sectionY() * 16;
 			for (int cell = 0; cell < SubChunkDecoder.CELLS_PER_SUBCHUNK; cell++) {
 				int localX = cell >> 8;
 				int localZ = (cell >> 4) & 0xF;
 				int localY = cell & 0xF;
-				BlockPos pos = new BlockPos(baseX + localX, sectionBaseY + localY, baseZ + localZ);
 				int runtimeId = sub.layers().get(0)[cell];
 				BedrockBlockState bedrock = resolve(pal, runtimeId);
 				if ("minecraft:unknown".equals(bedrock.name())) {
@@ -805,21 +844,17 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 					BedrockBlockState fluid = resolve(pal, sub.layers().get(1)[cell]);
 					String fluidJava = fluid.name().toLowerCase(java.util.Locale.ROOT);
 					if (fluidJava.contains("lava") || fluidJava.contains("water")) {
-						chunk.setBlockState(pos, BlockTranslator.translate(fluid), 0);
+						setTempBlock(chunk, baseX + localX, sectionBaseY + localY, baseZ + localZ,
+							safeTranslate(fluid));
 					}
 					continue;
 				}
 				if (BlockTranslator.isAir(bedrock)) {
 					continue;
 				}
-				BlockState javaState;
-				try {
-					javaState = BlockTranslator.translate(bedrock);
-				} catch (RuntimeException e) {
-					javaState = Blocks.STONE.defaultBlockState();
-				}
+				BlockState javaState = safeTranslate(bedrock);
 				if (javaState != Blocks.AIR.defaultBlockState()) {
-					chunk.setBlockState(pos, javaState, 0);
+					setTempBlock(chunk, baseX + localX, sectionBaseY + localY, baseZ + localZ, javaState);
 					nonAir++;
 				}
 			}
@@ -830,6 +865,47 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 				decoded.chunkX(), decoded.chunkZ(), nonAir, unknown);
 		}
 		return chunk;
+	}
+
+	private static BlockState safeTranslate(BedrockBlockState bedrock) {
+		try {
+			return BlockTranslator.translate(bedrock);
+		} catch (RuntimeException e) {
+			return Blocks.STONE.defaultBlockState();
+		}
+	}
+
+	/**
+	 * Sets a block on the unpublished temp chunk. This deliberately avoids
+	 * {@link LevelChunk#setBlockState}: that also pokes the live level's
+	 * light engine and chunk source, which races the render thread when
+	 * called from Netty threads (corrupted light sets / index errors).
+	 * Section-level writes maintain the section block counts, and the
+	 * temp chunk's own heightmaps are updated so the installed chunk
+	 * inherits sensible values through the packet-data copy.
+	 */
+	private static void setTempBlock(LevelChunk chunk, int x, int y, int z, BlockState state) {
+		int sectionIndex = chunk.getSectionIndex(y);
+		LevelChunkSection[] sections = chunk.getSections();
+		if (sectionIndex < 0 || sectionIndex >= sections.length) {
+			return;
+		}
+		int localX = x & 15;
+		int localY = y & 15;
+		int localZ = z & 15;
+		sections[sectionIndex].setBlockState(localX, localY, localZ, state, false);
+		net.minecraft.world.level.levelgen.Heightmap.Types[] types = {
+			net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING,
+			net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+			net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR,
+			net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE
+		};
+		for (var type : types) {
+			var heightmap = chunk.getHeightmap(type);
+			if (heightmap != null) {
+				heightmap.update(localX, y, localZ, state);
+			}
+		}
 	}
 
 	// --- Movement reporting (render thread, per tick) ------------------------------
