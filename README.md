@@ -5,17 +5,17 @@ no external proxy. BeLink embeds the [CloudburstMC Protocol](https://github.com/
 libraries (including their RakNet transport) in the mod jar and translates
 Bedrock packets to Java packets internally.
 
-> **Status: Milestone 2 — server joining (session established).**
-> Sign-in (Microsoft device code → Xbox Live → XSTS → Bedrock identity chain),
-> token caching/refresh, an account switcher, and the BeLink menu are
-> implemented — and BeLink can now **join a Bedrock server**: RakNet connect,
-> NetworkSettings/compression negotiation, login with the certificate chain,
-> the encryption handshake, resource-pack negotiation, and `StartGame`
-> (verified end-to-end against a Cloudburst test server). What is **not**
-> there yet is the Java-side world: packet translation (chunks, entities,
-> inventory) and rendering the Bedrock world in the Java client are the next
-> milestone, so a joined session currently reports its status in the menu
-> rather than showing the world.
+> **Status: Milestone 3 — world translation (v1).**
+> Sign-in, token caching/refresh, account switching, and the BeLink menu are
+> implemented — and BeLink can now **join a Bedrock server and see its
+> terrain in the Java client**: RakNet connect, compression/encryption
+> negotiation, login (chain + multiplayer token), resource packs, then
+> `StartGame` creates a real Java `ClientLevel` + player, and Bedrock
+> `LevelChunk` packets are decoded and installed as Java chunks with
+> translated block states (verified end-to-end against a Cloudburst test
+> server sending terrain chunks). Not there yet: entities, block entities,
+> inventory/interactions, and server-authoritative movement correction —
+> the world is viewable and walkable locally, but interactions are next.
 
 ## Requirements
 
@@ -35,7 +35,7 @@ against <https://fabricmc.net/develop> for 26.4: Loader 0.20.1, Fabric API
 
 ```bash
 export JAVA_HOME=/path/to/jdk-25   # any JDK 25
-./gradlew build        # builds build/libs/belink-0.4.2.jar
+./gradlew build        # builds build/libs/belink-0.5.0.jar
 ./gradlew test         # unit tests for the auth/config logic
 ./gradlew runClient    # launches a dev client
 ```
@@ -154,6 +154,7 @@ src/main/java/dev/belink/
   net/                   Cloudburst RakNet client: login packet, session manager, server address
 src/client/java/dev/belink/
   client/                Fabric client entry point, menu-button hooks
+  client/world/          Bedrock→Java world bridge (level/player/chunks, block translation)
   gui/                   the BeLink screen + Ore-style buttons
 src/test/java/dev/belink/  unit tests (config, accounts, JWT/chain parsing, signing, redaction)
 ```
@@ -173,6 +174,11 @@ src/test/java/dev/belink/  unit tests (config, accounts, JWT/chain parsing, sign
 - **Default skin geometry**: `assets/belink/skin_geometry.json` is Mojang's
   default `geometry.humanoid.custom` model, as embedded by
   [gophertunnel](https://github.com/Sandertv/gophertunnel) (Mojang/Microsoft).
+- **Block palette**: `assets/belink/block_palette.tsv` is derived from
+  [minecraft-data](https://github.com/PrismarineJS/minecraft-data) Bedrock
+  1.26.60 block states (runtime-id order), used for protocol 2259 chunk
+  translation (ids common to both versions are stable; newer blocks fall
+  back to stone).
 
 ## License
 

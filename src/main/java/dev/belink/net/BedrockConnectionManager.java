@@ -22,6 +22,7 @@ import org.cloudburstmc.protocol.bedrock.packet.ChunkRadiusUpdatedPacket;
 import org.cloudburstmc.protocol.bedrock.packet.DisconnectPacket;
 import org.cloudburstmc.protocol.bedrock.packet.LoginPacket;
 import org.cloudburstmc.protocol.bedrock.packet.NetworkSettingsPacket;
+import org.cloudburstmc.protocol.bedrock.packet.LevelChunkPacket;
 import org.cloudburstmc.protocol.bedrock.packet.PlayStatusPacket;
 import org.cloudburstmc.protocol.bedrock.packet.RequestChunkRadiusPacket;
 import org.cloudburstmc.protocol.bedrock.packet.RequestNetworkSettingsPacket;
@@ -55,6 +56,24 @@ import java.util.concurrent.atomic.AtomicLong;
  * state — callers (the GUI) poll {@link #getStatusText()} / {@link #getState()}.</p>
  */
 public final class BedrockConnectionManager {
+	/** Live-session callbacks, invoked on Netty threads; implementations must not block. */
+	public interface Listener {
+		default void onStartGame(StartGamePacket packet) {
+		}
+
+		default void onLevelChunk(LevelChunkPacket packet) {
+		}
+
+		default void onDisconnect(String reason) {
+		}
+	}
+
+	private volatile Listener listener;
+
+	public void setListener(Listener listener) {
+		this.listener = listener;
+	}
+
 	public enum State {
 		DISCONNECTED,
 		CONNECTING,
@@ -71,7 +90,7 @@ public final class BedrockConnectionManager {
 	private volatile int chunkRadius = -1;
 	private final AtomicLong packetsReceived = new AtomicLong();
 
-	private BedrockSession session;
+	private volatile BedrockSession session;
 	private NioEventLoopGroup eventLoopGroup;
 
 	public State getState() {
@@ -104,6 +123,18 @@ public final class BedrockConnectionManager {
 
 	public boolean isInGame() {
 		return state == State.IN_GAME;
+	}
+
+	/** Sends a packet on the live session, if any. Safe from any thread. */
+	public void sendPacket(org.cloudburstmc.protocol.bedrock.packet.BedrockPacket packet) {
+		BedrockSession current = session;
+		if (current != null && current.isConnected()) {
+			try {
+				current.sendPacket(packet);
+			} catch (RuntimeException e) {
+				BeLink.LOGGER.debug("Failed to send Bedrock packet {}: {}", packet.getClass().getSimpleName(), e.getMessage());
+			}
+		}
 	}
 
 	/**
@@ -236,6 +267,14 @@ public final class BedrockConnectionManager {
 		disconnectLocked("disconnect.disconnected");
 		state = State.DISCONNECTED;
 		statusText = friendly;
+		Listener l = listener;
+		if (l != null) {
+			try {
+				l.onDisconnect(friendly);
+			} catch (RuntimeException e) {
+				BeLink.LOGGER.warn("Disconnect listener failed: {}", e.getMessage());
+			}
+		}
 	}
 
 	private void setStatus(State newState, String text) {
@@ -419,6 +458,27 @@ public final class BedrockConnectionManager {
 			setStatus(State.IN_GAME, "Connected to " + connectedAddress + " — world translation coming in a later milestone.");
 			BeLink.LOGGER.info("StartGame from {}: dimension={}, gamemode={}, seed={}",
 				connectedAddress, packet.getDimensionId(), packet.getPlayerGameType(), packet.getSeed());
+			Listener l = listener;
+			if (l != null) {
+				try {
+					l.onStartGame(packet);
+				} catch (RuntimeException e) {
+					BeLink.LOGGER.warn("StartGame listener failed: {}", e.getMessage());
+				}
+			}
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(LevelChunkPacket packet) {
+			Listener l = listener;
+			if (l != null) {
+				try {
+					l.onLevelChunk(packet);
+				} catch (RuntimeException e) {
+					BeLink.LOGGER.warn("LevelChunk listener failed: {}", e.getMessage());
+				}
+			}
 			return PacketSignal.HANDLED;
 		}
 

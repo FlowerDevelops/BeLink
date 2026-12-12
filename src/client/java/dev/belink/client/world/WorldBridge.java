@@ -1,0 +1,369 @@
+package dev.belink.client.world;
+
+import dev.belink.BeLink;
+import dev.belink.net.BedrockConnectionManager;
+import dev.belink.net.BlockPalette;
+import dev.belink.net.BlockPalette.BedrockBlockState;
+import dev.belink.net.SubChunkDecoder;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.minecraft.client.ClientRecipeBook;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientChunkCache;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.multiplayer.CommonListenerCookie;
+import net.minecraft.client.multiplayer.LevelLoadTracker;
+import net.minecraft.client.player.KeyboardInput;
+import net.minecraft.client.player.ItemActivation;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.network.Connection;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.ServerLinks;
+import net.minecraft.stats.StatsCounter;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.DataLayer;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
+import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.flag.FeatureFlags;
+import io.netty.channel.ChannelFutureListener;
+import org.cloudburstmc.math.vector.Vector2f;
+import org.cloudburstmc.math.vector.Vector3f;
+import org.cloudburstmc.protocol.bedrock.data.ClientPlayMode;
+import org.cloudburstmc.protocol.bedrock.data.InputInteractionModel;
+import org.cloudburstmc.protocol.bedrock.data.InputMode;
+import org.cloudburstmc.protocol.bedrock.packet.LevelChunkPacket;
+import org.cloudburstmc.protocol.bedrock.packet.PlayerAuthInputPacket;
+import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket;
+import org.jspecify.annotations.Nullable;
+
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * Bridges a joined Bedrock session into the Java client: creates a vanilla
+ * {@link ClientLevel} + {@link LocalPlayer} (mirroring how
+ * {@code ClientPacketListener.handleLogin} does it, but with a discard
+ * connection instead of a Java server connection), installs translated
+ * chunks, tears the level down on disconnect, and reports local movement
+ * back to the Bedrock server each tick.
+ *
+ * <p>All Java-world mutation happens on the render thread; chunk decoding
+ * and temp-chunk building happen on Netty threads before installation.</p>
+ */
+public final class WorldBridge implements BedrockConnectionManager.Listener {
+	private volatile BlockPalette palette = new BlockPalette(java.util.List.of());
+	private volatile ClientLevel ownedLevel;
+	private volatile LocalPlayer player;
+	private volatile ClientPacketListener listener;
+	private long authTick;
+
+	private BedrockConnectionManager manager;
+
+	public void register(BedrockConnectionManager manager) {
+		this.manager = manager;
+		manager.setListener(this);
+		ClientTickEvents.END_CLIENT_TICK.register(client -> tickMovement(client));
+	}
+
+	// --- Bedrock session callbacks (Netty threads) ------------------------------
+
+	@Override
+	public void onStartGame(StartGamePacket packet) {
+		// Modern StartGame packets no longer carry the palette; runtime ids
+		// index the canonical per-protocol palette embedded with the mod.
+		BlockPalette fromPacket = BlockPalette.fromStartGame(packet.getBlockPalette());
+		BlockPalette newPalette = fromPacket.size() > 0 ? fromPacket : BlockPalette.embedded();
+		this.palette = newPalette;
+		int dimensionId = packet.getDimensionId();
+		GameType gameType = switch (packet.getPlayerGameType()) {
+			case CREATIVE -> GameType.CREATIVE;
+			case ADVENTURE -> GameType.ADVENTURE;
+			default -> GameType.SURVIVAL;
+		};
+		Vector3f pos = packet.getPlayerPosition();
+		Vector2f rot = packet.getRotation();
+		long runtimeId = packet.getRuntimeEntityId();
+		boolean hashed = packet.isBlockNetworkIdsHashed();
+		Minecraft mc = Minecraft.getInstance();
+		mc.execute(() -> createWorld(newPalette, dimensionId, gameType,
+			pos.getX(), pos.getY(), pos.getZ(), rot.getX(), rot.getY(), runtimeId, hashed));
+	}
+
+	@Override
+	public void onLevelChunk(LevelChunkPacket packet) {
+		ClientLevel level = ownedLevel;
+		if (level == null) {
+			return;
+		}
+		SubChunkDecoder.DecodedChunk decoded;
+		LevelChunk tempChunk;
+		try {
+			decoded = SubChunkDecoder.decode(packet);
+			tempChunk = buildChunk(level, decoded);
+		} catch (RuntimeException e) {
+			BeLink.LOGGER.warn("Could not decode Bedrock chunk {} {}: {}", packet.getChunkX(), packet.getChunkZ(), e.getMessage());
+			return;
+		}
+		int x = packet.getChunkX();
+		int z = packet.getChunkZ();
+		Minecraft mc = Minecraft.getInstance();
+		mc.execute(() -> installChunk(level, tempChunk, x, z));
+	}
+
+	@Override
+	public void onDisconnect(String reason) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null) {
+			mc.execute(() -> teardown());
+		}
+	}
+
+	// --- World creation (render thread) ------------------------------------------
+
+	private void createWorld(BlockPalette palette, int dimensionId, GameType gameType,
+		float posX, float posY, float posZ, float rotX, float rotY, long runtimeId, boolean hashedIds) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null) {
+			return;
+		}
+		if (hashedIds) {
+			BeLink.LOGGER.warn("Server uses hashed block network ids; chunk block mapping may be wrong (palette order assumed)");
+		}
+		teardownLevelOnly();
+
+		ResourceKey<Level> dimensionKey = switch (dimensionId) {
+			case 1 -> Level.NETHER;
+			case 2 -> Level.END;
+			default -> Level.OVERWORLD;
+		};
+		ResourceKey<DimensionType> dimensionTypeKey = switch (dimensionId) {
+			case 1 -> BuiltinDimensionTypes.NETHER;
+			case 2 -> BuiltinDimensionTypes.END;
+			default -> BuiltinDimensionTypes.OVERWORLD;
+		};
+		var registries = net.minecraft.client.multiplayer.ClientRegistryLayer.createRegistryAccess().compositeAccess();
+		Holder<DimensionType> dimensionType = registries.lookupOrThrow(Registries.DIMENSION_TYPE)
+			.getOrThrow(dimensionTypeKey);
+
+		DiscardConnection connection = new DiscardConnection();
+		var cookie = new CommonListenerCookie(
+			new LevelLoadTracker(),
+			new com.mojang.authlib.GameProfile(mc.getUser().getProfileId(), mc.getUser().getName()),
+			mc.getTelemetryManager().createWorldSessionManager(false, null, null, UUID.randomUUID()),
+			registries,
+			FeatureFlags.DEFAULT_FLAGS,
+			null,
+			null,
+			null,
+			java.util.Map.of(),
+			null,
+			Map.of(),
+			ServerLinks.EMPTY,
+			new HashMap<>(),
+			false,
+			net.minecraft.commands.SuggestionBox.EMPTY);
+		// Chunk cache radius/simulation distance are fixed for this bridge.
+		ClientPacketListener newListener = new ClientPacketListener(mc, connection, cookie);
+		mc.gameMode = new net.minecraft.client.multiplayer.MultiPlayerGameMode(mc, newListener);
+		ClientLevel.ClientLevelData levelData = new ClientLevel.ClientLevelData(Difficulty.NORMAL, false, false);
+		ClientLevel newLevel = new ClientLevel(newListener, levelData, dimensionKey, dimensionType, 8, 8, mc.levelExtractor, 63);
+		this.listener = newListener;
+		this.ownedLevel = newLevel;
+		mc.setLevel(newLevel);
+
+		LocalPlayer newPlayer = mc.gameMode.createPlayer(newLevel, new StatsCounter(), new ClientRecipeBook(), new ItemActivation());
+		int entityId = runtimeId > 0 && runtimeId <= Integer.MAX_VALUE ? (int) runtimeId : 1;
+		newPlayer.setId(entityId);
+		newLevel.addEntity(newPlayer);
+		newPlayer.input = new KeyboardInput(mc.options);
+		mc.gameMode.adjustPlayer(newPlayer);
+		mc.setCameraEntity(newPlayer);
+		newPlayer.resetPos();
+		newPlayer.setPos(posX, posY, posZ);
+		// StartGame rotation is (pitch, yaw).
+		newPlayer.setXRot(rotX);
+		newPlayer.setYRot(rotY);
+		mc.gameMode.setLocalMode(gameType, null);
+		mc.options.setServerRenderDistance(8);
+		this.player = newPlayer;
+		this.authTick = 0;
+
+		// Leave the BeLink menu and show the world as chunks stream in.
+		mc.gui.setScreen(null);
+		BeLink.LOGGER.info("Created Java world for Bedrock session (dimension {}, {} palette blocks)",
+			dimensionKey.identifier(), palette.size());
+	}
+
+	private void installChunk(ClientLevel level, LevelChunk tempChunk, int x, int z) {
+		if (ownedLevel != level) {
+			return;
+		}
+		ClientChunkCache chunkSource = level.getChunkSource();
+		var packetData = new ClientboundLevelChunkPacketData(tempChunk);
+		chunkSource.replaceWithPacketData(x, z, packetData);
+		level.queueLightUpdate(() -> applyFullbrightLight(level, x, z));
+	}
+
+	private void applyFullbrightLight(ClientLevel level, int x, int z) {
+		LevelChunk chunk = level.getChunkSource().getChunk(x, z, false);
+		if (chunk == null) {
+			return;
+		}
+		LevelLightEngine lightEngine = level.getChunkSource().getLightEngine();
+		byte[] fullBright = new byte[2048];
+		Arrays.fill(fullBright, (byte) 0xFF);
+		LevelChunkSection[] sections = chunk.getSections();
+		ChunkPos chunkPos = chunk.getPos();
+		for (int sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
+			int sectionY = level.getSectionYFromSectionIndex(sectionIndex);
+			net.minecraft.core.SectionPos sectionPos = net.minecraft.core.SectionPos.of(chunkPos, sectionY);
+			lightEngine.queueSectionData(LightLayer.SKY, sectionPos, new DataLayer(Arrays.copyOf(fullBright, fullBright.length)));
+			lightEngine.queueSectionData(LightLayer.BLOCK, sectionPos, null);
+			lightEngine.updateSectionStatus(sectionPos, sections[sectionIndex].hasOnlyAir());
+		}
+		lightEngine.setLightEnabled(chunkPos, true);
+		level.setSectionRangeDirty(x - 1, level.getMinSectionY(), z - 1, x + 1, level.getMaxSectionY(), z + 1);
+	}
+
+	// --- Chunk building (Netty thread, chunk not yet published) -------------------
+
+	private LevelChunk buildChunk(ClientLevel level, SubChunkDecoder.DecodedChunk decoded) {
+		LevelChunk chunk = new LevelChunk(level, new ChunkPos(decoded.chunkX(), decoded.chunkZ()));
+		BlockPalette pal = palette;
+		int baseX = decoded.chunkX() * 16;
+		int baseZ = decoded.chunkZ() * 16;
+		for (SubChunkDecoder.DecodedSubChunk sub : decoded.subChunks()) {
+			int sectionBaseY = sub.sectionY() * 16;
+			for (int cell = 0; cell < SubChunkDecoder.CELLS_PER_SUBCHUNK; cell++) {
+				int localX = cell >> 8;
+				int localZ = (cell >> 4) & 0xF;
+				int localY = cell & 0xF;
+				BlockPos pos = new BlockPos(baseX + localX, sectionBaseY + localY, baseZ + localZ);
+				int runtimeId = sub.layers().get(0)[cell];
+				BedrockBlockState bedrock = pal.get(runtimeId);
+				if (sub.layers().size() > 1 && BlockTranslator.isAir(bedrock)) {
+					// Waterlogged/fluid layer only: surface the fluid block.
+					BedrockBlockState fluid = pal.get(sub.layers().get(1)[cell]);
+					String fluidJava = fluid.name().toLowerCase(java.util.Locale.ROOT);
+					if (fluidJava.contains("lava") || fluidJava.contains("water")) {
+						chunk.setBlockState(pos, BlockTranslator.translate(fluid), 0);
+					}
+					continue;
+				}
+				if (BlockTranslator.isAir(bedrock)) {
+					continue;
+				}
+				BlockState javaState;
+				try {
+					javaState = BlockTranslator.translate(bedrock);
+				} catch (RuntimeException e) {
+					javaState = Blocks.STONE.defaultBlockState();
+				}
+				if (javaState != Blocks.AIR.defaultBlockState()) {
+					chunk.setBlockState(pos, javaState, 0);
+				}
+			}
+		}
+		return chunk;
+	}
+
+	// --- Movement reporting (render thread, per tick) ------------------------------
+
+	private void tickMovement(Minecraft client) {
+		LocalPlayer p = player;
+		ClientLevel level = ownedLevel;
+		if (p == null || level == null || client.level != level) {
+			return;
+		}
+		PlayerAuthInputPacket packet = new PlayerAuthInputPacket();
+		packet.setPosition(Vector3f.from((float) p.getX(), (float) p.getY(), (float) p.getZ()));
+		packet.setRotation(Vector3f.from(p.getXRot(), p.getYRot(), 0.0f));
+		var delta = p.getDeltaMovement();
+		packet.setDelta(Vector3f.from((float) delta.x, (float) delta.y, (float) delta.z));
+		packet.setMotion(Vector2f.from(0.0f, 0.0f));
+		packet.setAnalogMoveVector(Vector2f.from(0.0f, 0.0f));
+		packet.setRawMoveVector(Vector2f.from(0.0f, 0.0f));
+		packet.setInteractRotation(Vector2f.from(0.0f, 0.0f));
+		packet.setVehicleRotation(Vector2f.from(0.0f, 0.0f));
+		packet.setCameraOrientation(Vector3f.from(p.getXRot(), p.getYRot(), 0.0f));
+		packet.setVrGazeDirection(Vector3f.ZERO);
+		packet.setInputMode(InputMode.MOUSE);
+		packet.setPlayMode(ClientPlayMode.NORMAL);
+		packet.setInputInteractionModel(InputInteractionModel.CLASSIC);
+		packet.setPredictedVehicle(0L);
+		packet.setTick(authTick++);
+		BedrockConnectionManager mgr = manager;
+		if (mgr != null) {
+			mgr.sendPacket(packet);
+		}
+	}
+
+	// --- Teardown -------------------------------------------------------------------
+
+	private void teardownLevelOnly() {
+		ClientLevel old = ownedLevel;
+		ownedLevel = null;
+		player = null;
+		listener = null;
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null && old != null && mc.level == old) {
+			mc.setLevel(null);
+		}
+	}
+
+	private void teardown() {
+		if (ownedLevel == null) {
+			return;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		ClientLevel old = ownedLevel;
+		ownedLevel = null;
+		player = null;
+		listener = null;
+		if (mc != null && mc.level == old) {
+			mc.disconnectFromWorld(Component.translatable("disconnect.disconnected"));
+		}
+	}
+
+	/**
+	 * A Java-protocol connection that goes nowhere: the fake packet listener
+	 * requires a Connection, but all real traffic goes over the Bedrock
+	 * session. Sends are dropped (LocalPlayer sends movement packets here
+	 * every tick; the bridge sends Bedrock auth-input separately).
+	 */
+	static final class DiscardConnection extends Connection {
+		DiscardConnection() {
+			super(PacketFlow.CLIENTBOUND);
+		}
+
+		@Override
+		public void send(Packet<?> packet) {
+			// dropped intentionally
+		}
+
+		@Override
+		public void send(Packet<?> packet, @Nullable ChannelFutureListener listener, boolean flush) {
+			// dropped intentionally
+		}
+	}
+}

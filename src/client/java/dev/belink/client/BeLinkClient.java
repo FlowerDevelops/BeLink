@@ -10,6 +10,7 @@ import dev.belink.auth.model.CachedTokens;
 import dev.belink.config.AccountStore;
 import dev.belink.config.BeLinkConfig;
 import dev.belink.config.ConfigStore;
+import dev.belink.client.world.WorldBridge;
 import dev.belink.gui.BeLinkScreen;
 import dev.belink.gui.OreButton;
 import dev.belink.net.BedrockConnectionManager;
@@ -46,6 +47,7 @@ public final class BeLinkClient implements ClientModInitializer {
 		this.authService = new AuthService(accountStore,
 			new MicrosoftAuthClient(), new XboxLiveAuthClient(), new BedrockAuthClient());
 		this.connectionManager = new BedrockConnectionManager();
+		new WorldBridge().register(connectionManager);
 		BeLink.LOGGER.info("BeLink initialized ({} account(s) saved, CloudburstMC protocol available: {}, latest codec protocol {}).",
 			accountStore.getAccounts().size(),
 			BedrockProtocolInfo.isAvailable(), BedrockProtocolInfo.isAvailable() ? BedrockProtocolInfo.latestProtocolVersion() : -1);
