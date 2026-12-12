@@ -97,6 +97,13 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private record PendingChunk(int x, int z, int dimension, int subChunksLength, byte[] data) {
 	}
 
+	// Chunk diagnostics (also used to spot spawn-area problems in user logs).
+	private volatile int spawnChunkX = Integer.MIN_VALUE;
+	private volatile int spawnChunkZ = Integer.MIN_VALUE;
+	private final java.util.concurrent.atomic.AtomicInteger builtChunkLogs = new java.util.concurrent.atomic.AtomicInteger();
+	private final java.util.concurrent.atomic.AtomicInteger installedChunkLogs = new java.util.concurrent.atomic.AtomicInteger();
+	private final java.util.concurrent.atomic.AtomicBoolean loggedFirstDecoded = new java.util.concurrent.atomic.AtomicBoolean();
+
 	private BedrockConnectionManager manager;
 
 	public void register(BedrockConnectionManager manager) {
@@ -154,7 +161,14 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		java.util.function.Supplier<SubChunkDecoder.DecodedChunk> supplier) {
 		LevelChunk tempChunk;
 		try {
-			tempChunk = buildChunk(level, supplier.get());
+			SubChunkDecoder.DecodedChunk decoded = supplier.get();
+			if (loggedFirstDecoded.compareAndSet(false, true) && !decoded.subChunks().isEmpty()) {
+				var subs = decoded.subChunks();
+				BeLink.LOGGER.info("First chunk {} {}: {} subchunks sectionY {}..{} layers[0]={}",
+					x, z, subs.size(), subs.get(0).sectionY(), subs.get(subs.size() - 1).sectionY(),
+					subs.get(0).layers().size());
+			}
+			tempChunk = buildChunk(level, decoded);
 		} catch (RuntimeException e) {
 			BeLink.LOGGER.warn("Could not decode Bedrock chunk {} {}: {}", x, z, e.getMessage());
 			return;
@@ -195,6 +209,9 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			BeLink.LOGGER.info("Server uses hashed block network ids; resolving blocks via FNV-1a hash palette");
 		}
 		teardownLevelOnly();
+		builtChunkLogs.set(0);
+		installedChunkLogs.set(0);
+		loggedFirstDecoded.set(false);
 
 		ResourceKey<Level> dimensionKey = switch (dimensionId) {
 			case 1 -> Level.NETHER;
@@ -252,6 +269,14 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		mc.options.setServerRenderDistance(8);
 		this.player = newPlayer;
 		this.authTick = 0;
+		this.spawnChunkX = newPlayer.blockPosition().getX() >> 4;
+		this.spawnChunkZ = newPlayer.blockPosition().getZ() >> 4;
+		// Vanilla's login sets the chunk cache view center/radius from the
+		// spawn position (SetChunkCacheCenter/Radius packets); without this
+		// the cache stays centered on (0,0) and spawn chunks fall outside
+		// the tracked view range.
+		newLevel.getChunkSource().updateViewRadius(8);
+		newLevel.getChunkSource().updateViewCenter(this.spawnChunkX, this.spawnChunkZ);
 
 		// Replay chunks that arrived before the level existed.
 		PendingChunk pending;
@@ -358,10 +383,15 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 				}
 			}
 
+			// PauseScreen looks up the dialog registry (tolerates empty).
+			MappedRegistry<net.minecraft.server.dialog.Dialog> dialogs =
+				new MappedRegistry<>(Registries.DIALOG, com.mojang.serialization.Lifecycle.stable());
+
 			java.util.Map<ResourceKey<? extends Registry<?>>, Registry<?>> fallbacks = java.util.Map.of(
 				Registries.BIOME, biomes,
 				Registries.DIMENSION_TYPE, dimTypes,
-				Registries.DAMAGE_TYPE, damageTypes);
+				Registries.DAMAGE_TYPE, damageTypes,
+				Registries.DIALOG, dialogs);
 
 			RegistryAccess.Frozen frozen = new RegistryAccess.Frozen() {
 				@Override
@@ -412,7 +442,20 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		}
 		ClientChunkCache chunkSource = level.getChunkSource();
 		var packetData = new ClientboundLevelChunkPacketData(tempChunk);
-		chunkSource.replaceWithPacketData(x, z, packetData);
+		LevelChunk installed = chunkSource.replaceWithPacketData(x, z, packetData);
+		level.setSectionRangeDirty(x << 4, level.getMinY(), z << 4, (x << 4) + 15, level.getMaxY(), (z << 4) + 15);
+		if (installedChunkLogs.incrementAndGet() <= 3 || (x == spawnChunkX && z == spawnChunkZ)) {
+			int nonEmpty = 0;
+			if (installed != null) {
+				for (LevelChunkSection section : installed.getSections()) {
+					if (!section.hasOnlyAir()) {
+						nonEmpty++;
+					}
+				}
+			}
+			BeLink.LOGGER.info("Installed chunk {} {}: {} non-empty sections (result {})",
+				x, z, nonEmpty, installed != null ? "ok" : "null (out of view range?)");
+		}
 		level.queueLightUpdate(() -> applyFullbrightLight(level, x, z));
 	}
 
@@ -448,6 +491,8 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		BlockPalette pal = palette;
 		int baseX = decoded.chunkX() * 16;
 		int baseZ = decoded.chunkZ() * 16;
+		int nonAir = 0;
+		int unknown = 0;
 		for (SubChunkDecoder.DecodedSubChunk sub : decoded.subChunks()) {
 			int sectionBaseY = sub.sectionY() * 16;
 			for (int cell = 0; cell < SubChunkDecoder.CELLS_PER_SUBCHUNK; cell++) {
@@ -457,6 +502,9 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 				BlockPos pos = new BlockPos(baseX + localX, sectionBaseY + localY, baseZ + localZ);
 				int runtimeId = sub.layers().get(0)[cell];
 				BedrockBlockState bedrock = resolve(pal, runtimeId);
+				if ("minecraft:unknown".equals(bedrock.name())) {
+					unknown++;
+				}
 				if (sub.layers().size() > 1 && BlockTranslator.isAir(bedrock)) {
 					// Waterlogged/fluid layer only: surface the fluid block.
 					BedrockBlockState fluid = resolve(pal, sub.layers().get(1)[cell]);
@@ -477,8 +525,14 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 				}
 				if (javaState != Blocks.AIR.defaultBlockState()) {
 					chunk.setBlockState(pos, javaState, 0);
+					nonAir++;
 				}
 			}
+		}
+		if (builtChunkLogs.incrementAndGet() <= 3
+			|| (decoded.chunkX() == spawnChunkX && decoded.chunkZ() == spawnChunkZ)) {
+			BeLink.LOGGER.info("Built chunk {} {}: nonAirBlocks={} unknownStates={}",
+				decoded.chunkX(), decoded.chunkZ(), nonAir, unknown);
 		}
 		return chunk;
 	}
