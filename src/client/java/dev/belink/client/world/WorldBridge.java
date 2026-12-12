@@ -236,6 +236,8 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private boolean wasSwimming;
 	private boolean wasJumping;
 	private boolean wasFlying;
+	/** True until the spawn chunk has installed; gravity is held meanwhile so the placeholder-spawn fall can't bury the player. */
+	private boolean awaitingSpawnSettle;
 	private final java.util.concurrent.atomic.AtomicInteger correctionLogs = new java.util.concurrent.atomic.AtomicInteger();
 	private final java.util.concurrent.atomic.AtomicInteger inventoryLogs = new java.util.concurrent.atomic.AtomicInteger();
 
@@ -971,6 +973,12 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		// Players always tick once added, but make sure the entity section
 		// is ticking even if the spawn chunk installs before/after us.
 		newLevel.onChunkLoaded(newPlayer.chunkPosition());
+		// Hold gravity until the spawn chunk installs: servers send a
+		// placeholder position (e.g. Y=32768 during spawn search) before
+		// the real spawn, and falling through the not-yet-streamed terrain
+		// leaves the player embedded underground when the chunk lands.
+		newPlayer.setNoGravity(true);
+		awaitingSpawnSettle = true;
 		mc.gameMode.setLocalMode(gameType, null);
 		mc.options.setServerRenderDistance(8);
 		this.player = newPlayer;
@@ -1863,6 +1871,16 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			return;
 		}
 		flushStalePartials();
+		if (awaitingSpawnSettle) {
+			var chunkPos = p.chunkPosition();
+			boolean chunkReady = level.getChunkSource().getChunk(chunkPos.x(), chunkPos.z(), false) != null;
+			if (chunkReady || authTick > 200) {
+				p.setNoGravity(false);
+				awaitingSpawnSettle = false;
+				BeLink.LOGGER.info("Spawn settle complete (chunkReady={} tick={} posY={})",
+					chunkReady, authTick, p.getY());
+			}
+		}
 		// Belt-and-braces: never leave a stale death screen up once alive.
 		if (client.gui != null && client.gui.screen() instanceof net.minecraft.client.gui.screens.DeathScreen
 			&& p.getHealth() > 0.0F) {
@@ -2073,6 +2091,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		wasSwimming = false;
 		wasJumping = false;
 		wasFlying = false;
+		awaitingSpawnSettle = false;
 		if (ownedLevel == null) {
 			return;
 		}
