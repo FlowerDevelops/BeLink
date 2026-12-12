@@ -29,7 +29,7 @@ against <https://fabricmc.net/develop> for 26.4: Loader 0.20.1, Fabric API
 
 ```bash
 export JAVA_HOME=/path/to/jdk-25   # any JDK 25
-./gradlew build        # builds build/libs/belink-0.3.0.jar
+./gradlew build        # builds build/libs/belink-0.3.1.jar
 ./gradlew test         # unit tests for the auth/config logic
 ./gradlew runClient    # launches a dev client
 ```
@@ -144,13 +144,14 @@ src/test/java/dev/belink/  unit tests (config, accounts, JWT/chain parsing, sign
 
 - **CloudburstMC Protocol** (Apache-2.0) — the Bedrock protocol/RakNet
   libraries this mod is built on; see its license in the bundled jars.
-- **Ore UI styling**: BeLink's buttons and panel layout recreate Mojang's
-  Ore UI design system (primary/secondary buttons, header strip, dark
-  panels) from the design as documented and pictured on the
-  [Minecraft Wiki — Ore UI](https://minecraft.wiki/w/Ore_UI) and its
-  [Development Gallery](https://minecraft.wiki/w/Ore_UI/Development_Gallery).
-  The widget code and logo are original; colours follow the public Ore
-  token palette. Ore UI screenshots © Mojang/Microsoft, via the wiki.
+- **Ore UI styling**: BeLink's buttons are rendered pixel-for-pixel from
+  Mojang's Ore UI button tiles (elevated primary/secondary/neutral in
+  default, hovered, focused and pressed states), 9-sliced exactly as
+  Bedrock does — colours sampled from the textures as documented and
+  pictured on the [Minecraft Wiki — Ore UI](https://minecraft.wiki/w/Ore_UI)
+  and its [Development Gallery](https://minecraft.wiki/w/Ore_UI/Development_Gallery).
+  The panel layout follows the gallery sign-in screens. Widget code and
+  logo are original. Ore UI design/textures © Mojang/Microsoft, via the wiki.
 
 ## License
 

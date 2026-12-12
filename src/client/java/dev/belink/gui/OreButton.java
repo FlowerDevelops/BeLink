@@ -14,50 +14,33 @@ import net.minecraft.resources.Identifier;
 import java.util.Objects;
 
 /**
- * A button drawn in the style of Bedrock's <b>Ore UI</b> design system:
- * near-rectangular with a thin dark border, a lighter top highlight edge
- * and a darker bottom shadow band ("elevated"), plus hover / pressed /
- * focused / disabled states.
+ * A button rendered pixel-for-pixel in Bedrock's <b>Ore UI</b> style.
  *
- * <p>Variants follow the Ore tokens: <em>primary</em> is green with white
- * text, <em>secondary</em> is light grey with dark text. Use primary for the
- * one main action on a screen and secondary for everything else.</p>
+ * <p>Instead of approximating the look with flat fills, this draws the actual
+ * Ore UI button tiles (see {@link OreTiles}): each state (elevated default /
+ * hovered / focused / pressed) of each variant (primary green, secondary
+ * light, neutral dark) is rendered as a 9-slice from the same small tile
+ * Bedrock stretches — dark frame, highlight/edge slices, the flat centre
+ * face colour, and on elevated tiles the mid row + thick bottom shadow
+ * band. Slice thicknesses were measured from rendered Ore buttons
+ * (2px top/left/right, 4px bottom on elevated tiles; focused tiles add a
+ * white outer frame). Corners are square, exactly as in the source tiles.</p>
  *
- * <p>Styling recreated from Mojang's Ore UI design system as documented and
- * pictured on the Minecraft Wiki (<i>Ore UI</i> / <i>Development Gallery</i>),
- * with colours from the public Ore token palette. Original code; not
- * affiliated with Mojang.</p>
+ * <p>Tile colours sampled from Mojang's Ore UI textures as hosted on the
+ * Minecraft Wiki (Ore UI / Development Gallery references). Original
+ * rendering code; not affiliated with Mojang.</p>
  */
 public final class OreButton extends AbstractButton {
 	public enum Variant {
 		PRIMARY,
-		SECONDARY
+		SECONDARY,
+		NEUTRAL
 	}
 
-	// Ore UI colour tokens (green / grey scales).
-	private static final int PRIMARY_BG = 0xFF3C8527;          // green-50
-	private static final int PRIMARY_BG_HOVER = 0xFF52A535;    // green-40
-	private static final int PRIMARY_BG_PRESSED = 0xFF2A641C;  // green-60
-	private static final int PRIMARY_HIGHLIGHT = 0xFF639B52;
-	private static final int PRIMARY_SHADOW = 0xFF1D4D13;      // green-70
+	private static final int TEXT_ON_DARK = 0xFFFFFFFF;
+	private static final int TEXT_ON_SECONDARY = 0xFF1E1E1F;
+	private static final int TEXT_DISABLED = 0xFF58585A;
 
-	private static final int SECONDARY_BG = 0xFFD0D1D4;        // grey-30
-	private static final int SECONDARY_BG_HOVER = 0xFFF4F6F9;  // grey-10
-	private static final int SECONDARY_BG_PRESSED = 0xFFB1B2B5; // grey-40
-	private static final int SECONDARY_HIGHLIGHT = 0xFFE3E6E9;
-	private static final int SECONDARY_SHADOW = 0xFF58585A;    // grey-60
-
-	private static final int DISABLED_BG = 0xFF48494A;         // grey-70
-	private static final int DISABLED_BG_SECONDARY = 0xFF313233; // grey-80
-	private static final int TEXT_ON_PRIMARY = 0xFFFFFFFF;
-	private static final int TEXT_ON_SECONDARY = 0xFF1E1E1F;   // grey-100
-	private static final int TEXT_DISABLED = 0xFF8C8D90;       // grey-50
-
-	private static final int PRIMARY_BORDER = 0xFF1D4D13;     // green-70
-	private static final int SECONDARY_BORDER = 0xFF58585A;  // grey-60
-	private static final int DISABLED_BORDER = 0xFF242425;   // grey-90
-
-	private static final int CORNER_RADIUS = 3;
 	/** Icons for OreButton are the 256x256 BeLink logo texture. */
 	private static final int ICON_TEXTURE_SIZE = 256;
 
@@ -98,73 +81,136 @@ public final class OreButton extends AbstractButton {
 		super.onRelease(event);
 	}
 
+	/** A tile plus its 9-slice borders, in tile pixels (measured from rendered Ore buttons). */
+	private record TileChoice(int[][] tile, int sliceLeft, int sliceTop, int sliceRight, int sliceBottom) {
+		static TileChoice elevated(int[][] tile) {
+			// 5x7 tile: 2px top/left/right slices (frame + highlight/edge),
+			// 4px bottom slice (mid row + shadow band + frame); centre pixel stretched.
+			return new TileChoice(tile, 2, 2, 2, 4);
+		}
+
+		static TileChoice focused(int[][] tile) {
+			// 7x9 tile: white frame + black frame + edge slices.
+			return new TileChoice(tile, 3, 3, 3, 5);
+		}
+
+		static TileChoice pressed(int[][] tile) {
+			// 5x5 tile: no shadow band when pressed.
+			return new TileChoice(tile, 2, 2, 2, 2);
+		}
+	}
+
+	private TileChoice tileForState() {
+		if (!active) {
+			// 3x5 elevated-disabled tile: 1px sides, 2px top/bottom slices.
+			return new TileChoice(OreTiles.DISABLED_ELEVATED, 1, 2, 1, 2);
+		}
+		if (pressed) {
+			return TileChoice.pressed(switch (variant) {
+				case PRIMARY -> OreTiles.PRIMARY_PRESSED;
+				case SECONDARY -> OreTiles.SECONDARY_PRESSED;
+				case NEUTRAL -> OreTiles.NEUTRAL_PRESSED;
+			});
+		}
+		if (isFocused()) {
+			return TileChoice.focused(switch (variant) {
+				case PRIMARY -> OreTiles.PRIMARY_FOCUSED;
+				case SECONDARY -> OreTiles.SECONDARY_FOCUSED;
+				case NEUTRAL -> OreTiles.NEUTRAL_FOCUSED;
+			});
+		}
+		if (isHovered()) {
+			return TileChoice.elevated(switch (variant) {
+				case PRIMARY -> OreTiles.PRIMARY_HOVERED;
+				case SECONDARY -> OreTiles.SECONDARY_HOVERED;
+				case NEUTRAL -> OreTiles.NEUTRAL_HOVERED;
+			});
+		}
+		return TileChoice.elevated(switch (variant) {
+			case PRIMARY -> OreTiles.PRIMARY_DEFAULT;
+			case SECONDARY -> OreTiles.SECONDARY_DEFAULT;
+			case NEUTRAL -> OreTiles.NEUTRAL_DEFAULT;
+		});
+	}
+
 	@Override
 	protected void extractContents(GuiGraphicsExtractor graphics) {
-		boolean enabled = active;
-		boolean hovered = enabled && isHovered();
-		boolean isPressed = enabled && pressed;
+		TileChoice choice = tileForState();
+		drawTile9Slice(graphics, choice.tile(), choice.sliceLeft(), choice.sliceTop(),
+			choice.sliceRight(), choice.sliceBottom(), getX(), getY(), getWidth(), getHeight());
 
-		int bg;
-		int highlight;
-		int shadow;
-		int border;
 		int textColor;
-		if (!enabled) {
-			bg = variant == Variant.PRIMARY ? DISABLED_BG : DISABLED_BG_SECONDARY;
-			highlight = bg;
-			shadow = bg;
-			border = DISABLED_BORDER;
+		boolean textShadow;
+		if (!active) {
 			textColor = TEXT_DISABLED;
-		} else if (variant == Variant.PRIMARY) {
-			bg = isPressed ? PRIMARY_BG_PRESSED : hovered ? PRIMARY_BG_HOVER : PRIMARY_BG;
-			highlight = PRIMARY_HIGHLIGHT;
-			shadow = PRIMARY_SHADOW;
-			border = PRIMARY_BORDER;
-			textColor = TEXT_ON_PRIMARY;
-		} else {
-			bg = isPressed ? SECONDARY_BG_PRESSED : hovered ? SECONDARY_BG_HOVER : SECONDARY_BG;
-			highlight = SECONDARY_HIGHLIGHT;
-			shadow = SECONDARY_SHADOW;
-			border = SECONDARY_BORDER;
+			textShadow = false;
+		} else if (variant == Variant.SECONDARY) {
 			textColor = TEXT_ON_SECONDARY;
+			textShadow = false;
+		} else {
+			textColor = TEXT_ON_DARK;
+			textShadow = true;
 		}
 
-		int x = getX();
-		int y = getY();
-		int w = getWidth();
-		int h = getHeight();
-
-		if (isFocused()) {
-			// Ore focus ring: white outline just outside the button.
-			fillRounded(graphics, x - 1, y - 1, w + 2, h + 2, CORNER_RADIUS + 1, 0xFFFFFFFF);
-		}
-		// Dark 1px border (as in the gallery screenshots), then the face inset by 1px.
-		fillRounded(graphics, x, y, w, h, CORNER_RADIUS, border);
-		fillRounded(graphics, x + 1, y + 1, w - 2, h - 2, Math.max(0, CORNER_RADIUS - 1), bg);
-		if (enabled) {
-			// Top highlight edge and the thicker bottom shadow band of the
-			// "elevated" Ore buttons (skipped when pressed, which reads as
-			// the button sinking in).
-			if (!isPressed) {
-				graphics.fill(x + CORNER_RADIUS + 1, y + 2, x + w - CORNER_RADIUS - 1, y + 3, highlight);
-			}
-			graphics.fill(x + CORNER_RADIUS + 1, y + h - 4, x + w - CORNER_RADIUS - 1, y + h - 2, shadow);
-		}
-
-		int contentShift = isPressed ? 1 : 0;
 		Font font = Minecraft.getInstance().font;
 		int textWidth = font.width(message);
 		int iconSize = icon != null ? 16 : 0;
 		int gap = icon != null ? 4 : 0;
 		int totalWidth = textWidth + iconSize + gap;
-		int startX = x + (w - totalWidth) / 2;
-		int centerY = y + (h - 9) / 2 + contentShift;
+		int startX = getX() + (getWidth() - totalWidth) / 2;
+		int centerY = getY() + (getHeight() - 9) / 2;
 
 		if (icon != null) {
-			graphics.blit(GuiPipeline.TEXTURED, icon, startX, y + (h - iconSize) / 2 + contentShift,
+			graphics.blit(GuiPipeline.TEXTURED, icon, startX, getY() + (getHeight() - iconSize) / 2,
 				0.0f, 0.0f, iconSize, iconSize, ICON_TEXTURE_SIZE, ICON_TEXTURE_SIZE);
 		}
-		graphics.text(font, message, startX + iconSize + gap, centerY, textColor, true);
+		graphics.text(font, message, startX + iconSize + gap, centerY, textColor, textShadow);
+	}
+
+	/**
+	 * Draws a tile stretched to the destination rect the way Bedrock's
+	 * 9-slice does: the slice pixels on each side are mapped 1:1 (in GUI
+	 * pixels, so a 2px tile slice stays 2px), the centre region is stretched
+	 * nearest-neighbour. Rows are run-length grouped by source colour, so
+	 * this costs a handful of fills per row regardless of button width.
+	 */
+	static void drawTile9Slice(GuiGraphicsExtractor graphics, int[][] tile,
+		int sliceLeft, int sliceTop, int sliceRight, int sliceBottom,
+		int x, int y, int width, int height) {
+		int srcH = tile.length;
+		int srcW = tile[0].length;
+		int centerSrcW = srcW - sliceLeft - sliceRight;
+		int centerSrcH = srcH - sliceTop - sliceBottom;
+		int centerDstW = width - sliceLeft - sliceRight;
+		int centerDstH = height - sliceTop - sliceBottom;
+		if (centerDstW <= 0 || centerDstH <= 0 || centerSrcW <= 0 || centerSrcH <= 0) {
+			graphics.fill(x, y, x + width, y + height, tile[srcH / 2][srcW / 2]);
+			return;
+		}
+		for (int dy = 0; dy < height; dy++) {
+			int srcRow = srcIndex(dy, sliceTop, sliceBottom, centerSrcH, centerDstH, srcH);
+			int runStart = 0;
+			int runColor = tile[srcRow][srcIndex(0, sliceLeft, sliceRight, centerSrcW, centerDstW, srcW)];
+			for (int dx = 1; dx <= width; dx++) {
+				int color = dx < width
+					? tile[srcRow][srcIndex(dx, sliceLeft, sliceRight, centerSrcW, centerDstW, srcW)] : 0;
+				if (dx == width || color != runColor) {
+					graphics.fill(x + runStart, y + dy, x + dx, y + dy + 1, runColor);
+					runStart = dx;
+					runColor = color;
+				}
+			}
+		}
+	}
+
+	private static int srcIndex(int dst, int sliceStart, int sliceEnd, int centerSrc, int centerDst, int srcSize) {
+		if (dst < sliceStart) {
+			return dst;
+		}
+		if (dst >= sliceStart + centerDst) {
+			return srcSize - sliceEnd + (dst - (sliceStart + centerDst));
+		}
+		return sliceStart + (dst - sliceStart) * centerSrc / centerDst;
 	}
 
 	@Override

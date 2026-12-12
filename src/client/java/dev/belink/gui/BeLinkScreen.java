@@ -45,9 +45,10 @@ public final class BeLinkScreen extends Screen {
 	private static final int RED = 0xFFE5534B;
 	private static final int GREEN_DOT = 0xFF6CC349;
 	private static final int GREY_DOT = 0xFF8C8D90;
-	private static final int PANEL_BG = 0xF21E1E1F;
-	private static final int HEADER_BG = 0xFF3F3F40;
-	private static final int HEADER_RULE = 0xFF141414;
+	// Sampled from the gallery sign-in panel: body #313233, header strip #48494A.
+	private static final int PANEL_BG = 0xFF313233;
+	private static final int HEADER_BG = 0xFF48494A;
+	private static final int HEADER_RULE = 0xFF1E1E1F;
 	private static final int HEADER_HEIGHT = 40;
 
 	private static final ExecutorService LOGIN_EXECUTOR = Executors.newSingleThreadExecutor(new ThreadFactory() {
@@ -126,9 +127,9 @@ public final class BeLinkScreen extends Screen {
 		logoutButton = new OreButton(0, 0, 10, 24, Component.literal("Logout"),
 			OreButton.Variant.SECONDARY, this::onLogoutPressed);
 		copyButton = new OreButton(0, 0, 140, 22, Component.literal("Copy code"),
-			OreButton.Variant.SECONDARY, this::onCopyPressed);
+			OreButton.Variant.NEUTRAL, this::onCopyPressed);
 		switchButton = new OreButton(0, 0, 190, 22, Component.literal("Switch account"),
-			OreButton.Variant.SECONDARY, () -> {
+			OreButton.Variant.NEUTRAL, () -> {
 				showAccounts = !showAccounts;
 				if (showAccounts) {
 					syncAccountRows();
@@ -138,12 +139,12 @@ public final class BeLinkScreen extends Screen {
 		addAccountButton = new OreButton(0, 0, 10, 22, Component.literal("+ Add account"),
 			OreButton.Variant.SECONDARY, this::onAddAccountPressed);
 		advancedToggleButton = new OreButton(0, 0, 190, 22, Component.literal("Advanced settings"),
-			OreButton.Variant.SECONDARY, () -> {
+			OreButton.Variant.NEUTRAL, () -> {
 				showAdvanced = !showAdvanced;
 				relayout();
 			});
 		doneButton = new OreButton(0, 0, 190, 22, Component.literal("Done"),
-			OreButton.Variant.SECONDARY, this::onClose);
+			OreButton.Variant.NEUTRAL, this::onClose);
 		addRenderableWidget(loginButton);
 		addRenderableWidget(logoutButton);
 		addRenderableWidget(copyButton);
@@ -198,7 +199,7 @@ public final class BeLinkScreen extends Screen {
 			boolean current = profile == active;
 			String label = profile.displayLabel() + (current ? "  (current)" : "");
 			OreButton row = new OreButton(0, 0, 10, 22, Component.literal(label),
-				current ? OreButton.Variant.PRIMARY : OreButton.Variant.SECONDARY,
+				current ? OreButton.Variant.PRIMARY : OreButton.Variant.NEUTRAL,
 				() -> onAccountRowPressed(profile.getId()));
 			addRenderableWidget(row);
 			accountRows.add(row);
@@ -539,9 +540,9 @@ public final class BeLinkScreen extends Screen {
 		super.extractBackground(graphics);
 		// Ore-style modal panel (as on Bedrock's sign-in screens): dark body
 		// with a lighter header strip across the top, separated by a rule.
-		OreButton.fillRounded(graphics, panelX, panelY, panelWidth, panelBottom - panelY, 10, PANEL_BG);
+		OreButton.fillRounded(graphics, panelX, panelY, panelWidth, panelBottom - panelY, 3, PANEL_BG);
 		if (panelWidth > 24 && panelBottom - panelY > HEADER_HEIGHT) {
-			OreButton.fillRounded(graphics, panelX, panelY, panelWidth, HEADER_HEIGHT, 10, HEADER_BG);
+			OreButton.fillRounded(graphics, panelX, panelY, panelWidth, HEADER_HEIGHT, 3, HEADER_BG);
 			graphics.fill(panelX, panelY + HEADER_HEIGHT - 10, panelX + panelWidth, panelY + HEADER_HEIGHT, HEADER_BG);
 			graphics.fill(panelX + 1, panelY + HEADER_HEIGHT, panelX + panelWidth - 1, panelY + HEADER_HEIGHT + 1, HEADER_RULE);
 		}
