@@ -29,7 +29,7 @@ against <https://fabricmc.net/develop> for 26.4: Loader 0.20.1, Fabric API
 
 ```bash
 export JAVA_HOME=/path/to/jdk-25   # any JDK 25
-./gradlew build        # builds build/libs/belink-0.1.2.jar
+./gradlew build        # builds build/libs/belink-0.2.0.jar
 ./gradlew test         # unit tests for the auth/config logic
 ./gradlew runClient    # launches a dev client
 ```
@@ -74,12 +74,14 @@ BeLink signs you in with Microsoft's OAuth2 **device code flow** as a
 
 1. Launch Minecraft with BeLink installed. Click **BeLink** (bottom-left) on
    the title screen or on the multiplayer screen.
-2. Paste your Azure **Application (client) ID** into the first field. The
-   tenant defaults to `consumers`; edit it (and the scopes) only if you know
-   you need to. Every edit is saved to `config/belink.json` immediately.
-   (Builds may ship with a default client ID — see
-   `BeLinkConfig.DEFAULT_CLIENT_ID` — in which case the field is pre-filled
-   and you can just click Login; a value you type here always overrides it.)
+2. Click **Login** — that's normally all you need to do. This build ships
+   with a default client ID (see `BeLinkConfig.DEFAULT_CLIENT_ID`), so the
+   menu is pre-filled and ready to go.
+   The Azure credentials (client ID, tenant — default `consumers` — and
+   scopes) live under **Advanced settings** in the menu, hidden by default
+   since most people never need to change them. Expanding it and editing a
+   field saves to `config/belink.json` immediately, and a value you set
+   there overrides the shipped default.
 3. Click **Login**. BeLink shows a verification link and a short code:
    open the link in a browser, enter the code (or use **Copy code**), and
    sign in with the Microsoft account that owns Minecraft, approving the

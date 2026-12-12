@@ -10,11 +10,11 @@ import dev.belink.config.BeLinkConfig;
 import dev.belink.config.ConfigStore;
 import dev.belink.config.TokenStore;
 import dev.belink.gui.BeLinkScreen;
+import dev.belink.gui.OreButton;
 import dev.belink.net.BedrockProtocolInfo;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.fabric.api.client.screen.v1.Screens;
-import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen;
 import net.minecraft.network.chat.Component;
@@ -47,10 +47,9 @@ public final class BeLinkClient implements ClientModInitializer {
 		// bottom-left, clear of the vanilla buttons.
 		ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) -> {
 			if (screen instanceof TitleScreen || screen instanceof JoinMultiplayerScreen) {
-				Button button = Button.builder(Component.literal("BeLink"),
-						clicked -> client.setScreenAndShow(new BeLinkScreen(screen)))
-					.bounds(8, scaledHeight - 24, 80, 20)
-					.build();
+				OreButton button = new OreButton(8, scaledHeight - 24, 92, 20,
+					Component.literal("BeLink"), OreButton.Variant.PRIMARY, BeLinkScreen.LOGO_ID,
+					() -> client.setScreenAndShow(new BeLinkScreen(screen)));
 				Screens.getWidgets(screen).add(button);
 			}
 		});

@@ -7,10 +7,11 @@ import dev.belink.auth.model.DeviceCode;
 import dev.belink.client.BeLinkClient;
 import dev.belink.config.BeLinkConfig;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
 import net.minecraft.util.FormattedCharSequence;
 
 import java.util.List;
@@ -20,19 +21,28 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ThreadFactory;
 
 /**
- * The BeLink menu: Microsoft sign-in status, device-code login, logout, and
- * the editable Azure credentials (saved to {@code config/belink.json} on
- * every change).
+ * The BeLink menu, styled after Bedrock's Ore UI: a dark rounded panel,
+ * the BeLink logo, one green primary action (Login), quiet secondary
+ * actions, and the Azure credential fields tucked away behind an
+ * <em>Advanced settings</em> toggle (they only appear if no client ID is
+ * configured, or when the user asks for them).
  *
  * <p>All network work runs on a single background thread; progress callbacks
  * are marshalled back to the render thread with {@code Minecraft.execute}.
  * Closing the screen cancels an in-flight login.</p>
  */
 public final class BeLinkScreen extends Screen {
+	public static final Identifier LOGO_ID = Identifier.fromNamespaceAndPath(BeLink.MOD_ID, "icon");
+
 	private static final int WHITE = 0xFFFFFF;
-	private static final int GRAY = 0xAAAAAA;
-	private static final int YELLOW = 0xFFFF55;
-	private static final int RED = 0xFF5555;
+	private static final int TEXT = 0xFFF4F6F9;
+	private static final int MUTED = 0xFFB1B2B5;
+	private static final int YELLOW = 0xFFFFD953;
+	private static final int RED = 0xFFE5534B;
+	private static final int GREEN_DOT = 0xFF6CC349;
+	private static final int GREY_DOT = 0xFF8C8D90;
+	private static final int PANEL_BG = 0xF21E1E1F;
+	private static final int PANEL_EDGE = 0xFF48494A;
 
 	private static final ExecutorService LOGIN_EXECUTOR = Executors.newSingleThreadExecutor(new ThreadFactory() {
 		@Override
@@ -49,9 +59,11 @@ public final class BeLinkScreen extends Screen {
 	private EditBox clientIdField;
 	private EditBox tenantField;
 	private EditBox scopesField;
-	private Button loginButton;
-	private Button logoutButton;
-	private Button copyButton;
+	private OreButton loginButton;
+	private OreButton logoutButton;
+	private OreButton copyButton;
+	private OreButton advancedToggleButton;
+	private OreButton doneButton;
 
 	// UI state, only touched on the render thread except where noted.
 	private volatile boolean busy;
@@ -59,12 +71,27 @@ public final class BeLinkScreen extends Screen {
 	private volatile DeviceCode deviceCode;
 	private String statusText;
 	private boolean statusIsError;
+	private boolean showAdvanced;
 	private Future<?> loginFuture;
+
+	// Layout, recomputed by relayout() (render thread only).
+	private int panelX;
+	private int panelY;
+	private int panelWidth;
+	private int panelBottom;
+	private int innerX;
+	private int innerWidth;
+	private int headerY;
+	private int statusY;
+	private int deviceY = -1;
+	private int fieldsTop = -1;
+	private int footerY;
 
 	public BeLinkScreen(Screen parent) {
 		super(Component.literal("BeLink"));
 		this.parent = parent;
 		this.config = BeLinkClient.get().getConfig();
+		this.showAdvanced = !config.hasClientId();
 		this.statusText = initialStatus();
 	}
 
@@ -76,73 +103,157 @@ public final class BeLinkScreen extends Screen {
 		if (BeLinkClient.get().getAuthService().isSignedIn()) {
 			return "Signed in";
 		}
-		return "Not signed in";
+		return "Not signed in — click Login to connect your Microsoft account.";
 	}
 
 	@Override
 	protected void init() {
 		super.init();
-		int fieldWidth = Math.min(320, Math.max(120, width - 40));
-		int left = (width - fieldWidth) / 2;
 
-		// --- Action buttons -------------------------------------------------
-		int buttonWidth = (fieldWidth - 16) / 3;
-		int buttonsY = 50;
-		loginButton = Button.builder(Component.literal("Login"), button -> onLoginPressed())
-			.bounds(left, buttonsY, buttonWidth, 20).build();
-		logoutButton = Button.builder(Component.literal("Logout"), button -> onLogoutPressed())
-			.bounds(left + buttonWidth + 8, buttonsY, buttonWidth, 20).build();
-		Button doneButton = Button.builder(Component.literal("Done"), button -> onClose())
-			.bounds(left + (buttonWidth + 8) * 2, buttonsY, buttonWidth, 20).build();
+		loginButton = new OreButton(0, 0, 10, 24, Component.literal("Login"),
+			OreButton.Variant.PRIMARY, this::onLoginPressed);
+		logoutButton = new OreButton(0, 0, 10, 24, Component.literal("Logout"),
+			OreButton.Variant.SECONDARY, this::onLogoutPressed);
+		copyButton = new OreButton(0, 0, 140, 22, Component.literal("Copy code"),
+			OreButton.Variant.SECONDARY, this::onCopyPressed);
+		advancedToggleButton = new OreButton(0, 0, 190, 22, Component.literal("Advanced settings"),
+			OreButton.Variant.SECONDARY, () -> {
+				showAdvanced = !showAdvanced;
+				relayout();
+			});
+		doneButton = new OreButton(0, 0, 190, 22, Component.literal("Done"),
+			OreButton.Variant.SECONDARY, this::onClose);
 		addRenderableWidget(loginButton);
 		addRenderableWidget(logoutButton);
+		addRenderableWidget(copyButton);
+		addRenderableWidget(advancedToggleButton);
 		addRenderableWidget(doneButton);
 
-		// --- Device code + copy ---------------------------------------------
-		copyButton = Button.builder(Component.literal("Copy code"), button -> onCopyPressed())
-			.bounds((width - 140) / 2, 106, 140, 20).build();
-		copyButton.active = false;
-		copyButton.setVisible(false);
-		addRenderableWidget(copyButton);
-
-		// --- Azure credentials (saved immediately on change) ------------------
-		int fieldsTop = 138;
-		int blockHeight = 32;
-
-		clientIdField = credentialField(left, fieldsTop, fieldWidth,
-			"Azure Application (client) ID",
-			config.getClientId(),
+		clientIdField = credentialField("Azure Application (client) ID", config.getClientId(),
 			value -> {
 				config.setClientId(value);
 				BeLinkClient.get().getConfigStore().save(config);
 			});
-		tenantField = credentialField(left, fieldsTop + blockHeight, fieldWidth,
-			"Tenant (consumers, common, or your tenant id)",
-			config.getTenant(),
+		tenantField = credentialField("Tenant", config.getTenant(),
 			value -> {
 				config.setTenant(value);
 				BeLinkClient.get().getConfigStore().save(config);
 			});
-		scopesField = credentialField(left, fieldsTop + blockHeight * 2, fieldWidth,
-			"Scopes (space separated)",
-			config.scopeString(),
+		scopesField = credentialField("Scopes", config.scopeString(),
 			value -> {
 				config.setScopesFromText(value);
 				BeLinkClient.get().getConfigStore().save(config);
 			});
-		updateWidgetStates();
+
+		relayout();
 	}
 
-	private EditBox credentialField(int x, int labelY, int fieldWidth, String label,
-		String initialValue, java.util.function.Consumer<String> onChange) {
-		EditBox field = new EditBox(font, x, labelY + 11, fieldWidth, 20, Component.literal(label));
+	private EditBox credentialField(String label, String initialValue,
+		java.util.function.Consumer<String> onChange) {
+		EditBox field = new EditBox(font, 0, 0, 100, 20, Component.literal(label));
 		field.setMaxLength(256);
 		field.setValue(initialValue == null ? "" : initialValue);
-		// setValue above may already fire the responder on some versions;
-		// saving the same value again is harmless.
 		field.setResponder(onChange);
 		addRenderableWidget(field);
 		return field;
+	}
+
+	/**
+	 * Recomputes every widget position from the current state (screen size,
+	 * whether the device-code block is showing, whether advanced settings are
+	 * expanded). Render-thread only.
+	 */
+	private void relayout() {
+		panelWidth = Math.min(360, Math.max(170, width - 32));
+		panelX = (width - panelWidth) / 2;
+		panelY = 16;
+		innerX = panelX + 16;
+		innerWidth = panelWidth - 32;
+		int centerX = width / 2;
+
+		headerY = panelY + 10;
+		int cursor = headerY + 34 + 8;
+
+		statusY = cursor;
+		int statusLines = Math.min(3, Math.max(1,
+			font.split(Component.literal(statusText == null ? "" : statusText), innerWidth).size()));
+		cursor += statusLines * 10 + 4;
+
+		int buttonsY = cursor;
+		int halfWidth = (innerWidth - 8) / 2;
+		loginButton.setX(innerX);
+		loginButton.setY(buttonsY);
+		loginButton.setWidth(halfWidth);
+		loginButton.setHeight(24);
+		logoutButton.setX(innerX + halfWidth + 8);
+		logoutButton.setY(buttonsY);
+		logoutButton.setWidth(halfWidth);
+		logoutButton.setHeight(24);
+		cursor += 24 + 10;
+
+		// Device-code block: only takes space while a login is in flight.
+		if (deviceCode != null || busy) {
+			deviceY = cursor;
+			int uriLines = 1;
+			if (deviceCode != null) {
+				uriLines = Math.min(2, font.split(
+					Component.literal("Open " + deviceCode.displayUri()), innerWidth).size());
+			}
+			int copyY = deviceY + uriLines * 10 + 16;
+			copyButton.setX(centerX - 70);
+			copyButton.setY(copyY);
+			copyButton.setWidth(140);
+			copyButton.setHeight(22);
+			cursor = copyY + 22 + 8;
+		} else {
+			deviceY = -1;
+		}
+
+		advancedToggleButton.setX(centerX - 95);
+		advancedToggleButton.setY(cursor);
+		advancedToggleButton.setWidth(190);
+		advancedToggleButton.setHeight(22);
+		advancedToggleButton.setMessage(Component.literal(showAdvanced ? "Hide advanced" : "Advanced settings"));
+		cursor += 22 + 8;
+
+		if (showAdvanced) {
+			fieldsTop = cursor;
+			int blockHeight = 32;
+			clientIdField.setX(innerX);
+			clientIdField.setY(fieldsTop + 11);
+			clientIdField.setWidth(innerWidth);
+			tenantField.setX(innerX);
+			tenantField.setY(fieldsTop + blockHeight + 11);
+			tenantField.setWidth(innerWidth);
+			scopesField.setX(innerX);
+			scopesField.setY(fieldsTop + blockHeight * 2 + 11);
+			scopesField.setWidth(innerWidth);
+			cursor = fieldsTop + blockHeight * 3 + 4;
+		} else {
+			fieldsTop = -1;
+		}
+		clientIdField.setVisible(showAdvanced);
+		tenantField.setVisible(showAdvanced);
+		scopesField.setVisible(showAdvanced);
+
+		doneButton.setX(centerX - 95);
+		doneButton.setY(cursor);
+		doneButton.setWidth(190);
+		doneButton.setHeight(22);
+		cursor += 22 + 8;
+
+		footerY = cursor;
+		int footerLines = Math.min(2, font.split(Component.literal(footerText()), innerWidth).size());
+		cursor += Math.max(1, footerLines) * 10 + 2;
+
+		panelBottom = cursor + 8;
+		updateWidgetStates();
+	}
+
+	private String footerText() {
+		return showAdvanced
+			? "A client ID is not a secret (public client). Tokens live in config/belink-tokens.json — never share that file."
+			: "Sign-in uses your Microsoft account. Your tokens stay on this device.";
 	}
 
 	// --- Login / logout -------------------------------------------------------
@@ -153,6 +264,10 @@ public final class BeLinkScreen extends Screen {
 		}
 		String validation = config.validationError();
 		if (validation != null) {
+			if (!showAdvanced) {
+				showAdvanced = true;
+				relayout();
+			}
 			setStatus(validation, true);
 			return;
 		}
@@ -162,7 +277,7 @@ public final class BeLinkScreen extends Screen {
 		cancelled = false;
 		deviceCode = null;
 		setStatus("Contacting Microsoft…", false);
-		updateWidgetStates();
+		relayout();
 
 		LoginProgress progress = new LoginProgress() {
 			@Override
@@ -170,7 +285,7 @@ public final class BeLinkScreen extends Screen {
 				minecraft.execute(() -> {
 					deviceCode = code;
 					setStatus("Waiting for you to sign in in your browser…", false);
-					updateWidgetStates();
+					relayout();
 				});
 			}
 
@@ -190,21 +305,21 @@ public final class BeLinkScreen extends Screen {
 					}
 					busy = false;
 					deviceCode = null;
-					updateWidgetStates();
+					relayout();
 				});
 			} catch (AuthException e) {
 				BeLink.LOGGER.warn("BeLink login failed at stage {}: {}", e.getStage(), e.getMessage());
 				minecraft.execute(() -> {
 					setStatus(e.getMessage(), true);
 					busy = false;
-					updateWidgetStates();
+					relayout();
 				});
 			} catch (RuntimeException e) {
 				BeLink.LOGGER.warn("BeLink login failed unexpectedly: {}", e.getMessage());
 				minecraft.execute(() -> {
 					setStatus("Login failed unexpectedly. See the game log for details, then try again.", true);
 					busy = false;
-					updateWidgetStates();
+					relayout();
 				});
 			}
 			return null;
@@ -218,6 +333,7 @@ public final class BeLinkScreen extends Screen {
 		BeLinkClient.get().getAuthService().logout();
 		deviceCode = null;
 		setStatus("Signed out. Click Login to sign in again.", false);
+		relayout();
 	}
 
 	private void onCopyPressed() {
@@ -226,20 +342,25 @@ public final class BeLinkScreen extends Screen {
 			return;
 		}
 		minecraft.keyboardHandler.setClipboard(code.userCode());
-		setStatus("Code " + code.userCode() + " copied - paste it into the browser page.", false);
+		setStatus("Code copied — paste it into the browser page.", false);
 	}
 
 	private void setStatus(String text, boolean isError) {
 		statusText = text == null ? "" : text;
 		statusIsError = isError;
+		if (loginButton != null) {
+			// Status length varies (long errors wrap to 3 lines); reflow.
+			relayout();
+		}
 	}
 
 	private void updateWidgetStates() {
 		if (loginButton != null) {
 			loginButton.active = !busy;
+			loginButton.setMessage(Component.literal(busy ? "Signing in…" : "Login"));
 		}
 		if (logoutButton != null) {
-			logoutButton.active = !busy;
+			logoutButton.active = !busy && BeLinkClient.get().getAuthService().isSignedIn();
 		}
 		if (copyButton != null) {
 			copyButton.active = deviceCode != null;
@@ -269,45 +390,71 @@ public final class BeLinkScreen extends Screen {
 	// --- Rendering --------------------------------------------------------------
 
 	@Override
+	public void extractBackground(GuiGraphicsExtractor graphics) {
+		super.extractBackground(graphics);
+		// Ore-style modal panel behind everything on this screen.
+		OreButton.fillRounded(graphics, panelX, panelY, panelWidth, panelBottom - panelY, 10, PANEL_BG);
+		if (panelWidth > 24) {
+			graphics.fill(panelX + 10, panelY + 1, panelX + panelWidth - 10, panelY + 2, PANEL_EDGE);
+		}
+	}
+
+	@Override
 	public void extractRenderState(GuiGraphicsExtractor graphics) {
 		super.extractRenderState(graphics);
 
-		graphics.centeredText(font, title, width / 2, 14, WHITE);
+		int centerX = width / 2;
 
-		int columnWidth = Math.min(320, Math.max(120, width - 40));
-		int left = (width - columnWidth) / 2;
+		// Header: logo + wordmark, centred as a group.
+		String wordmark = "BeLink";
+		int logoSize = 34;
+		int groupWidth = logoSize + 8 + font.width(wordmark);
+		int headerX = centerX - groupWidth / 2;
+		graphics.blit(GuiPipeline.TEXTURED, LOGO_ID, headerX, headerY, 0.0f, 0.0f, logoSize, logoSize, 256, 256);
+		graphics.text(font, wordmark, headerX + logoSize + 8, headerY + (logoSize - 9) / 2, WHITE, true);
 
-		// Status line (wrapped, centred).
-		drawWrappedCentered(graphics, statusText, width / 2, 28, columnWidth,
-			statusIsError ? RED : GRAY, 2);
+		// Status line with a state dot.
+		drawStatus(graphics, centerX);
 
 		// Device-code instructions, shown while a login is in flight.
 		DeviceCode code = deviceCode;
-		if (code != null) {
-			int uriLines = drawWrappedCentered(graphics, "1. Open " + code.displayUri(), width / 2, 70, columnWidth, WHITE, 2);
-			graphics.centeredText(font, "2. Enter this code: " + code.userCode(), width / 2,
-				70 + Math.max(1, uriLines) * (font.lineHeight + 1) + 2, YELLOW);
-		} else if (busy) {
-			graphics.centeredText(font, "Follow the instructions above to finish signing in.", width / 2, 78, GRAY);
+		if (code != null && deviceY >= 0) {
+			int uriLines = drawWrappedCentered(graphics, "Open " + code.displayUri(), centerX, deviceY, innerWidth, TEXT, 2);
+			graphics.centeredText(font, "Enter code:  " + code.userCode(), centerX,
+				deviceY + Math.max(1, uriLines) * 10 + 4, YELLOW);
+		} else if (busy && deviceY >= 0) {
+			graphics.centeredText(font, "Waiting for Microsoft…", centerX, deviceY, MUTED);
 		}
 
-		// Field labels.
-		int fieldsTop = 138;
-		int blockHeight = 32;
-		graphics.text(font, "Azure credentials (saved to config/belink.json)", left, fieldsTop - 13, WHITE);
-		boolean needsClientId = !config.hasClientId() && !busy;
-		graphics.text(font, needsClientId ? "Application (client) ID (required)" : "Application (client) ID",
-			left, fieldsTop + 1, needsClientId ? YELLOW : GRAY);
-		graphics.text(font, "Tenant", left, fieldsTop + blockHeight + 1, GRAY);
-		graphics.text(font, "Scopes", left, fieldsTop + blockHeight * 2 + 1, GRAY);
+		// Advanced credential labels (fields themselves are widgets).
+		if (showAdvanced && fieldsTop >= 0) {
+			boolean needsClientId = !config.hasClientId() && !busy;
+			graphics.text(font, needsClientId ? "Application (client) ID (required)" : "Application (client) ID",
+				innerX, fieldsTop + 1, needsClientId ? YELLOW : MUTED);
+			graphics.text(font, "Tenant", innerX, fieldsTop + 32 + 1, MUTED);
+			graphics.text(font, "Scopes", innerX, fieldsTop + 64 + 1, MUTED);
+		}
 
-		// Footer note.
-		String note = "The Azure app must be a public client with \"Allow public client flows\" enabled. "
-			+ "Tokens are stored separately in config/belink-tokens.json - never share that file.";
-		drawWrappedCentered(graphics, note, width / 2, fieldsTop + blockHeight * 3 + 8, columnWidth, GRAY, 3);
+		drawWrappedCentered(graphics, footerText(), centerX, footerY, innerWidth, MUTED, 2);
 	}
 
-	/** Draws wrapped text centred on {@code centerX}; returns the number of lines drawn. */
+	private void drawStatus(GuiGraphicsExtractor graphics, int centerX) {
+		List<FormattedCharSequence> lines = font.split(Component.literal(statusText == null ? "" : statusText), innerWidth);
+		int shown = Math.min(Math.max(1, lines.size()), 3);
+		int color = statusIsError ? RED : TEXT;
+		for (int i = 0; i < shown; i++) {
+			FormattedCharSequence line = lines.get(i);
+			int lineWidth = font.width(line);
+			graphics.text(font, line, centerX - lineWidth / 2, statusY + i * 10, color);
+			if (i == 0 && !statusIsError) {
+				int dotColor = BeLinkClient.get().getAuthService().isSignedIn() ? GREEN_DOT : GREY_DOT;
+				int dotX = centerX - lineWidth / 2 - 12;
+				int dotY = statusY + 2;
+				OreButton.fillRounded(graphics, dotX, dotY, 7, 7, 3, dotColor);
+			}
+		}
+	}
+
 	private int drawWrappedCentered(GuiGraphicsExtractor graphics, String text, int centerX, int y,
 		int maxWidth, int color, int maxLines) {
 		if (text == null || text.isBlank()) {
@@ -318,7 +465,7 @@ public final class BeLinkScreen extends Screen {
 		for (int i = 0; i < shown; i++) {
 			FormattedCharSequence line = lines.get(i);
 			int lineX = centerX - font.width(line) / 2;
-			graphics.text(font, line, lineX, y + i * (font.lineHeight + 1), color);
+			graphics.text(font, line, lineX, y + i * 10, color);
 		}
 		return shown;
 	}
