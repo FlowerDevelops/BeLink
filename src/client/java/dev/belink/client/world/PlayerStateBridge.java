@@ -263,16 +263,23 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 		if (player == null) {
 			return;
 		}
+		// The ability *set* in the packet enumerates capability types the
+		// layer carries (lobbies send MAY_FLY/INSTABUILD for MEMBERs without
+		// enabling them), so membership must not enable flight/build modes.
+		// Vanilla semantics — and setLocalMode on game-type changes — derive
+		// these flags from the game mode; re-assert that derivation here in
+		// case an abilities packet lands after the game-type packet.
+		GameType mode = mc.gameMode != null ? mc.gameMode.getPlayerMode() : GameType.SURVIVAL;
 		var abilities = player.getAbilities();
-		abilities.mayfly = snapshot.mayfly();
-		abilities.instabuild = snapshot.instabuild();
-		abilities.invulnerable = snapshot.invulnerable();
+		abilities.instabuild = mode == GameType.CREATIVE;
+		abilities.mayfly = mode == GameType.CREATIVE || mode == GameType.SPECTATOR;
+		abilities.invulnerable = mode == GameType.SPECTATOR;
 		if (!abilities.mayfly && abilities.flying) {
 			abilities.flying = false;
 		}
 		if (loggedFirstAbilitiesApply.compareAndSet(false, true)) {
-			BeLink.LOGGER.info("Applied Bedrock abilities to local player: mayfly={} instabuild={} invulnerable={} (uniqueEntityId {})",
-				snapshot.mayfly(), snapshot.instabuild(), snapshot.invulnerable(), snapshot.uniqueEntityId());
+			BeLink.LOGGER.info("Bedrock abilities packet (set flags mayfly={} instabuild={} invulnerable={}) ignored for privileges; using game mode {} (uniqueEntityId {})",
+				snapshot.mayfly(), snapshot.instabuild(), snapshot.invulnerable(), mode, snapshot.uniqueEntityId());
 		}
 	}
 

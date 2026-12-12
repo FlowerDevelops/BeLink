@@ -193,6 +193,8 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private boolean wasSprinting;
 	private boolean wasSneaking;
 	private boolean wasSwimming;
+	private boolean wasJumping;
+	private boolean wasFlying;
 	private final java.util.concurrent.atomic.AtomicInteger correctionLogs = new java.util.concurrent.atomic.AtomicInteger();
 	private final java.util.concurrent.atomic.AtomicInteger inventoryLogs = new java.util.concurrent.atomic.AtomicInteger();
 
@@ -1402,6 +1404,26 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			inputData.add(PlayerAuthInputData.STOP_SWIMMING);
 		}
 		wasSwimming = swimming;
+		// Jump-initiated event (server fires jump/exhaustion handling) and
+		// vertical intent while swimming or flying.
+		if (jump && !wasJumping && p.onGround()) {
+			inputData.add(PlayerAuthInputData.START_JUMPING);
+		}
+		wasJumping = jump;
+		boolean flying = p.getAbilities().flying;
+		if (jump && (swimming || flying)) {
+			inputData.add(PlayerAuthInputData.WANT_UP);
+		}
+		if (sneak && (swimming || flying)) {
+			inputData.add(PlayerAuthInputData.WANT_DOWN);
+		}
+		if (flying && !wasFlying) {
+			inputData.add(PlayerAuthInputData.START_FLYING);
+		}
+		if (!flying && wasFlying) {
+			inputData.add(PlayerAuthInputData.STOP_FLYING);
+		}
+		wasFlying = flying;
 		if (teleportAckPackets > 0) {
 			inputData.add(PlayerAuthInputData.HANDLE_TELEPORT);
 			teleportAckPackets--;
@@ -1486,6 +1508,8 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		wasSprinting = false;
 		wasSneaking = false;
 		wasSwimming = false;
+		wasJumping = false;
+		wasFlying = false;
 		if (ownedLevel == null) {
 			return;
 		}
