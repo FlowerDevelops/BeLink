@@ -334,9 +334,25 @@ public final class BedrockConnectionManager {
 				connectedAddress, Bedrock_v2259.CODEC.getProtocolVersion());
 		}
 
+		private final java.util.Map<String, java.util.concurrent.atomic.AtomicInteger> inboundTypeCounts =
+			new java.util.concurrent.ConcurrentHashMap<>();
+
 		@Override
 		public PacketSignal handlePacket(BedrockPacket packet) {
 			packetsReceived.incrementAndGet();
+			String type = packet.getClass().getSimpleName();
+			int count = inboundTypeCounts
+				.computeIfAbsent(type, t -> new java.util.concurrent.atomic.AtomicInteger())
+				.incrementAndGet();
+			if (count == 1 && state == State.IN_GAME) {
+				String detail = "";
+				if (!type.equals("LevelChunkPacket") && !type.equals("ItemComponentPacket")
+					&& !type.equals("CreativeContentPacket") && !type.equals("AddPlayerPacket")) {
+					String text = String.valueOf(packet);
+					detail = " " + (text.length() > 240 ? text.substring(0, 240) + "..." : text);
+				}
+				BeLink.LOGGER.info("Inbound {} (first) {}", type, detail);
+			}
 			return BedrockPacketHandler.super.handlePacket(packet);
 		}
 
