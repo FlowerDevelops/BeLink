@@ -249,6 +249,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			net.minecraft.commands.SuggestionBox.EMPTY);
 		// Chunk cache radius/simulation distance are fixed for this bridge.
 		ClientPacketListener newListener = new ClientPacketListener(mc, connection, cookie);
+		initListenerBrand(newListener);
 		mc.gameMode = new net.minecraft.client.multiplayer.MultiPlayerGameMode(mc, newListener);
 		ClientLevel.ClientLevelData levelData = new ClientLevel.ClientLevelData(Difficulty.NORMAL, false, false);
 		ClientLevel newLevel = new ClientLevel(newListener, levelData, dimensionKey, dimensionType, 8, 8, mc.levelExtractor, 63);
@@ -443,6 +444,27 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 				effects, BiomeGenerationSettings.EMPTY);
 		} catch (ReflectiveOperationException e) {
 			throw new IllegalStateException("Could not construct fallback plains biome", e);
+		}
+	}
+
+	/**
+	 * The fake listener never receives a brand packet, leaving serverBrand
+	 * null — which the F3 debug overlay dereferences (DebugEntryTps).
+	 */
+	private static void initListenerBrand(ClientPacketListener listener) {
+		Class<?> cls = listener.getClass();
+		while (cls != null) {
+			try {
+				var field = cls.getDeclaredField("serverBrand");
+				field.setAccessible(true);
+				field.set(listener, "BeLink");
+				return;
+			} catch (NoSuchFieldException e) {
+				cls = cls.getSuperclass();
+			} catch (ReflectiveOperationException e) {
+				BeLink.LOGGER.warn("Could not set server brand on fake listener: {}", e.getMessage());
+				return;
+			}
 		}
 	}
 

@@ -10,13 +10,13 @@ import org.cloudburstmc.protocol.common.util.VarInts;
 import java.util.List;
 
 /**
- * {@link NetworkChunkPublisherUpdatePacket} serializer with the saved-chunks
- * count written as an unsigned varint (the classic Bedrock array encoding).
- * Cloudburst's bundled v544+ serializer writes that count as a little-endian
- * int32 instead; CubeCraft's server decoder rejects the resulting packet
- * after the radius field (connection dropped with a DecoderException as soon
- * as the first publisher update is sent), while position/radius encodings
- * match. Everything else mirrors the upstream serializer.
+ * {@link NetworkChunkPublisherUpdatePacket} serializer writing only position
+ * and radius (the pre-544 wire layout, without the saved-chunks array).
+ * CubeCraft's server decoder rejects both Cloudburst's bundled layout
+ * (little-endian int32 saved-chunks count) and a varint-count variant —
+ * the connection is dropped with a DecoderException as soon as the first
+ * publisher update is sent — while vanilla Bedrock servers accept the
+ * short form when no chunks are being saved.
  */
 public final class ChunkPublisherSerializer implements BedrockPacketSerializer<NetworkChunkPublisherUpdatePacket> {
 	public static final ChunkPublisherSerializer INSTANCE = new ChunkPublisherSerializer();
@@ -25,24 +25,19 @@ public final class ChunkPublisherSerializer implements BedrockPacketSerializer<N
 	public void serialize(ByteBuf buf, BedrockCodecHelper helper, NetworkChunkPublisherUpdatePacket packet) {
 		helper.writeVector3i(buf, packet.getPosition());
 		VarInts.writeUnsignedInt(buf, packet.getRadius());
-		List<Vector2i> saved = packet.getSavedChunks();
-		VarInts.writeUnsignedInt(buf, saved == null ? 0 : saved.size());
-		if (saved != null) {
-			for (Vector2i chunk : saved) {
-				VarInts.writeInt(buf, chunk.getX());
-				VarInts.writeInt(buf, chunk.getY());
-			}
-		}
 	}
 
 	@Override
 	public void deserialize(ByteBuf buf, BedrockCodecHelper helper, NetworkChunkPublisherUpdatePacket packet) {
 		packet.setPosition(helper.readVector3i(buf));
 		packet.setRadius(VarInts.readUnsignedInt(buf));
-		int count = VarInts.readUnsignedInt(buf);
-		List<Vector2i> saved = packet.getSavedChunks();
-		for (int i = 0; i < count; i++) {
-			saved.add(Vector2i.from(VarInts.readInt(buf), VarInts.readInt(buf)));
+		// Tolerate a saved-chunks array if a server ever sends one.
+		if (buf.isReadable()) {
+			int count = VarInts.readUnsignedInt(buf);
+			List<Vector2i> saved = packet.getSavedChunks();
+			for (int i = 0; i < count && buf.isReadable(); i++) {
+				saved.add(Vector2i.from(VarInts.readInt(buf), VarInts.readInt(buf)));
+			}
 		}
 	}
 }

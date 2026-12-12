@@ -550,7 +550,10 @@ public final class BedrockConnectionManager {
 
 		@Override
 		public PacketSignal handle(ChunkRadiusUpdatedPacket packet) {
-			chunkRadius = packet.getRadius();
+			if (packet.getRadius() != chunkRadius) {
+				chunkRadius = packet.getRadius();
+				BeLink.LOGGER.info("Server granted chunk radius {}", chunkRadius);
+			}
 			return PacketSignal.HANDLED;
 		}
 
