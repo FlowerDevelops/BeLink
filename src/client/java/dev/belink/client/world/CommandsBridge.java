@@ -37,9 +37,44 @@ public final class CommandsBridge implements BedrockConnectionManager.Listener {
 		manager.addListener(this);
 	}
 
-	/** Installs {@link SuggestionBox#EMPTY} so chat/command handling never NPEs. */
+	/** Node inspector for synthetic commands packets: everything executable, nothing restricted. */
+	private static final net.minecraft.network.protocol.game.ClientboundCommandsPacket.NodeInspector<SuggestionContext> INSPECTOR =
+		new net.minecraft.network.protocol.game.ClientboundCommandsPacket.NodeInspector<>() {
+			@Override
+			public boolean isExecutable(com.mojang.brigadier.tree.CommandNode<? extends SuggestionContext> node) {
+				return node.getCommand() != null;
+			}
+
+			@Override
+			public boolean isRestricted(com.mojang.brigadier.tree.CommandNode<? extends SuggestionContext> node) {
+				return false;
+			}
+		};
+
+	/**
+	 * Installs an empty suggestion box through the real commands-packet
+	 * path so chat/command handling (including Fabric's client-command
+	 * mixin) initializes exactly like after a Java login. Falls back to
+	 * reflectively setting {@link SuggestionBox#EMPTY} if that fails.
+	 */
 	public static void installEmptySuggestions(ClientPacketListener listener) {
-		setSuggestionBox(listener, SuggestionBox.EMPTY);
+		if (!installViaPacket(listener, new CommandDispatcher<>())) {
+			setSuggestionBox(listener, SuggestionBox.EMPTY);
+		}
+	}
+
+	/** Feeds a synthetic commands packet through the listener's own handler. */
+	private static boolean installViaPacket(ClientPacketListener listener,
+		CommandDispatcher<SuggestionContext> dispatcher) {
+		try {
+			var packet = new net.minecraft.network.protocol.game.ClientboundCommandsPacket(
+				dispatcher.getRoot(), INSPECTOR);
+			listener.handleCommands(packet);
+			return true;
+		} catch (RuntimeException e) {
+			BeLink.LOGGER.warn("Could not install commands packet: {}", e.getMessage());
+			return false;
+		}
 	}
 
 	@Override
@@ -75,9 +110,17 @@ public final class CommandsBridge implements BedrockConnectionManager.Listener {
 				return;
 			}
 			CommandDispatcher<SuggestionContext> dispatcher = buildDispatcher(names);
-			SuggestionBox box = newSuggestionBox(dispatcher);
-			if (box != null && setSuggestionBox(listener, box)) {
+			// Route through handleCommands (not reflective field injection):
+			// Fabric's client-command mixin keys its active dispatcher off
+			// that path — bypassing it leaves activeDispatcher null and
+			// sendCommand NPEs inside Fabric's executeCommand.
+			if (installViaPacket(listener, dispatcher)) {
 				BeLink.LOGGER.info("Installed Brigadier suggestions for {} Bedrock commands", names.size());
+			} else {
+				SuggestionBox box = newSuggestionBox(dispatcher);
+				if (box != null) {
+					setSuggestionBox(listener, box);
+				}
 			}
 		} catch (RuntimeException e) {
 			BeLink.LOGGER.warn("Could not install command suggestions: {}", e.getMessage());
