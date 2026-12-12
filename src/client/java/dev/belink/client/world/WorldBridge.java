@@ -61,9 +61,7 @@ import org.cloudburstmc.math.vector.Vector3f;
 import org.cloudburstmc.protocol.bedrock.data.ClientPlayMode;
 import org.cloudburstmc.protocol.bedrock.data.InputInteractionModel;
 import org.cloudburstmc.protocol.bedrock.data.InputMode;
-import org.cloudburstmc.math.vector.Vector3i;
 import org.cloudburstmc.protocol.bedrock.packet.LevelChunkPacket;
-import org.cloudburstmc.protocol.bedrock.packet.NetworkChunkPublisherUpdatePacket;
 import org.cloudburstmc.protocol.bedrock.packet.PlayerAuthInputPacket;
 import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket;
 import org.jspecify.annotations.Nullable;
@@ -106,9 +104,6 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private final java.util.concurrent.atomic.AtomicInteger installedChunkLogs = new java.util.concurrent.atomic.AtomicInteger();
 	private final java.util.concurrent.atomic.AtomicBoolean loggedFirstDecoded = new java.util.concurrent.atomic.AtomicBoolean();
 	private volatile boolean loggedMovementSent;
-	private int lastPublisherChunkX = Integer.MIN_VALUE;
-	private int lastPublisherChunkZ = Integer.MIN_VALUE;
-	private int lastPublisherRadius = -1;
 	private volatile long runtimeEntityId;
 	private volatile boolean sentInitialized;
 
@@ -222,9 +217,6 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		installedChunkLogs.set(0);
 		loggedFirstDecoded.set(false);
 		sentInitialized = false;
-		lastPublisherChunkX = Integer.MIN_VALUE;
-		lastPublisherChunkZ = Integer.MIN_VALUE;
-		lastPublisherRadius = -1;
 
 		ResourceKey<Level> dimensionKey = switch (dimensionId) {
 			case 1 -> Level.NETHER;
@@ -605,42 +597,32 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		if (mgr != null) {
 			mgr.sendPacket(packet);
 			if (!sentInitialized) {
-				// Tell the server the local player is initialized (vanilla
-				// clients send this right after StartGame). Servers gate
-				// chunk streaming on it, and publisher updates sent before
-				// initialization get the connection dropped on CubeCraft.
+				// Vanilla clients send these right after StartGame: the
+				// initialized handshake, then a chunk-radius request.
+				// (The pre-StartGame radius request we send during resource
+				// packs is ignored by servers whose gameplay handler is
+				// only installed after login, hence no ChunkRadiusUpdated
+				// and no chunk streaming until now.)
 				sentInitialized = true;
 				org.cloudburstmc.protocol.bedrock.packet.SetLocalPlayerAsInitializedPacket initialized =
 					new org.cloudburstmc.protocol.bedrock.packet.SetLocalPlayerAsInitializedPacket();
 				initialized.setRuntimeEntityId(runtimeEntityId);
 				mgr.sendPacket(initialized);
-				BeLink.LOGGER.info("Sent SetLocalPlayerAsInitialized (runtimeId {})", runtimeEntityId);
+				org.cloudburstmc.protocol.bedrock.packet.RequestChunkRadiusPacket radius =
+					new org.cloudburstmc.protocol.bedrock.packet.RequestChunkRadiusPacket();
+				radius.setRadius(8);
+				radius.setMaxRadius(32);
+				mgr.sendPacket(radius);
+				BeLink.LOGGER.info("Sent SetLocalPlayerAsInitialized (runtimeId {}) + chunk radius request", runtimeEntityId);
 			}
-			// Modern Bedrock servers stream chunks around the client's
-			// chunk-publisher position; without this update many servers
-			// never send LevelChunkPackets at all. Send only on chunk change
-			// (like the vanilla client), at the server-granted radius.
-			int pubChunkX = p.blockPosition().getX() >> 4;
-			int pubChunkZ = p.blockPosition().getZ() >> 4;
-			// Publisher radius is in BLOCKS (servers send chunkRadius << 4);
-			// a radius of a few blocks computes to a zero-chunk view on
-			// some servers and gets the connection dropped. Also delay the
-			// first publisher update ~1s: sending it in the very first tick
-			// gets the connection dropped on CubeCraft.
-			int pubRadius = (mgr.getChunkRadius() > 0 ? mgr.getChunkRadius() : 4) << 4;
-			if (authTick > 20 && (pubChunkX != lastPublisherChunkX || pubChunkZ != lastPublisherChunkZ || pubRadius != lastPublisherRadius)) {
-				lastPublisherChunkX = pubChunkX;
-				lastPublisherChunkZ = pubChunkZ;
-				lastPublisherRadius = pubRadius;
-				NetworkChunkPublisherUpdatePacket publisher = new NetworkChunkPublisherUpdatePacket();
-				publisher.setPosition(Vector3i.from(p.blockPosition().getX(), p.blockPosition().getY(), p.blockPosition().getZ()));
-				publisher.setRadius(pubRadius);
-				mgr.sendPacket(publisher);
-				BeLink.LOGGER.info("Sent chunk publisher update at {} radius {}", publisher.getPosition(), pubRadius);
-			}
+			// NOTE: NetworkChunkPublisherUpdatePacket is server->client only
+			// (recipient=CLIENT in the codec); sending it client->server
+			// gets the connection dropped with a DecoderException on
+			// Cloudburst-family servers. Chunk streaming is driven by the
+			// server from our auth-input positions instead.
 			if (!loggedMovementSent) {
 				loggedMovementSent = true;
-				BeLink.LOGGER.info("Sending PlayerAuthInput + NetworkChunkPublisherUpdate to Bedrock server");
+				BeLink.LOGGER.info("Sending PlayerAuthInput to Bedrock server");
 			}
 		}
 	}
