@@ -29,7 +29,7 @@ public final class BeLinkConfig {
 	 * e.g. {@code "11111111-2222-3333-4444-555555555555"}.
 	 * Leave empty to require each user to supply their own in the menu/config.
 	 */
-	public static final String DEFAULT_CLIENT_ID = "";
+	public static final String DEFAULT_CLIENT_ID = "9937b498-175c-4bd7-8997-c492dcfb7948";
 
 	public static final String DEFAULT_TENANT = "consumers";
 	public static final List<String> DEFAULT_SCOPES = List.of("XboxLive.signin", "offline_access");
