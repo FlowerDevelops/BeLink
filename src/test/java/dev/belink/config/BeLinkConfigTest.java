@@ -5,7 +5,6 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -17,12 +16,15 @@ class BeLinkConfigTest {
 		assertEquals("consumers", config.getTenant());
 		assertEquals(List.of("XboxLive.signin", "offline_access"), config.getScopes());
 		assertEquals("XboxLive.signin offline_access", config.scopeString());
-		assertFalse(config.hasClientId());
+		// Whatever the build ships as its default client ID (may be empty).
+		assertEquals(BeLinkConfig.DEFAULT_CLIENT_ID, config.getClientId());
+		assertEquals(!BeLinkConfig.DEFAULT_CLIENT_ID.isBlank(), config.hasClientId());
 	}
 
 	@Test
 	void missingClientIdIsFriendlyValidationError() {
 		BeLinkConfig config = new BeLinkConfig();
+		config.setClientId("");
 		String error = config.validationError();
 		assertNotNull(error);
 		assertTrue(error.contains("client ID"), error);
@@ -45,6 +47,17 @@ class BeLinkConfigTest {
 		assertEquals(List.of("XboxLive.signin", "offline_access", "extra.scope"), config.getScopes());
 		config.setScopesFromText("   ");
 		assertEquals(BeLinkConfig.DEFAULT_SCOPES, config.getScopes());
+	}
+
+	@Test
+	void savedClientIdOverridesDefaultAndEmptyFallsBack() {
+		assertEquals("saved-id-123",
+			BeLinkConfig.fromJson(new BeLinkConfig("saved-id-123", "consumers", List.of()).toJson()).getClientId());
+
+		// A file from an older build has "" saved; it must fall back to the default.
+		com.google.gson.JsonObject emptySaved = new com.google.gson.JsonObject();
+		emptySaved.addProperty("clientId", "");
+		assertEquals(BeLinkConfig.DEFAULT_CLIENT_ID, BeLinkConfig.fromJson(emptySaved).getClientId());
 	}
 
 	@Test

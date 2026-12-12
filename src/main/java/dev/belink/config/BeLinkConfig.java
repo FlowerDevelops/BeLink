@@ -12,15 +12,29 @@ import java.util.Objects;
  * Azure app credentials for the Microsoft OAuth2 device-code flow.
  *
  * <p>Stored in {@code config/belink.json}. The app is a <em>public client</em>
- * (no client secret) with "Allow public client flows" enabled in Azure.
- * The client id is not a secret, but it is still only ever logged at debug
- * level by the config store when the file is (re)written.</p>
+ * (no client secret) with "Allow public client flows" enabled in Azure.</p>
+ *
+ * <p>{@link #DEFAULT_CLIENT_ID} lets a build ship with the maintainer's own
+ * Entra app registration pre-filled, so end users don't each have to create
+ * an Azure app. A client ID for a public client is a public identifier, not
+ * a credential - it is safe to commit (this is how desktop apps ship it).
+ * It must be <em>your own</em> app registration: never ship Microsoft's or
+ * Minecraft's official client IDs. A value in {@code belink.json} (edited in
+ * the menu) always overrides this default.</p>
  */
 public final class BeLinkConfig {
+	/**
+	 * The client ID shipped with this build: paste your Entra app's
+	 * "Application (client) ID" here (Overview page of the app registration),
+	 * e.g. {@code "11111111-2222-3333-4444-555555555555"}.
+	 * Leave empty to require each user to supply their own in the menu/config.
+	 */
+	public static final String DEFAULT_CLIENT_ID = "";
+
 	public static final String DEFAULT_TENANT = "consumers";
 	public static final List<String> DEFAULT_SCOPES = List.of("XboxLive.signin", "offline_access");
 
-	private String clientId = "";
+	private String clientId = DEFAULT_CLIENT_ID;
 	private String tenant = DEFAULT_TENANT;
 	private List<String> scopes = new ArrayList<>(DEFAULT_SCOPES);
 
@@ -118,7 +132,11 @@ public final class BeLinkConfig {
 			return config;
 		}
 		if (json.has("clientId") && json.get("clientId").isJsonPrimitive()) {
-			config.clientId = json.get("clientId").getAsString().trim();
+			String saved = json.get("clientId").getAsString().trim();
+			// A saved (non-empty) value wins; an empty/missing one falls back
+			// to the client ID shipped with this build. This also upgrades
+			// config files created by older builds, which have "" saved.
+			config.clientId = saved.isEmpty() ? DEFAULT_CLIENT_ID : saved;
 		}
 		if (json.has("tenant") && json.get("tenant").isJsonPrimitive()) {
 			config.setTenant(json.get("tenant").getAsString());

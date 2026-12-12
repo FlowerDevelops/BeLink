@@ -59,6 +59,16 @@ BeLink signs you in with Microsoft's OAuth2 **device code flow** as a
    No client secret and no API permissions are needed — BeLink requests the
    `XboxLive.signin` and `offline_access` scopes at runtime.
 
+> **Maintainers:** to ship BeLink with *your* app pre-filled (so users don't
+> each need an Azure registration), paste that ID into
+> `BeLinkConfig.DEFAULT_CLIENT_ID` in
+> `src/main/java/dev/belink/config/BeLinkConfig.java`. A public client's ID
+> is a public identifier, not a secret (there is no client secret to protect),
+> so it is safe to commit — desktop apps ship theirs this way. Use **your own**
+> app registration, never Microsoft's/Minecraft's official client IDs.
+> Config files with an empty saved ID fall back to this default, and any ID
+> a user types in the menu overrides it.
+
 ## Using BeLink
 
 1. Launch Minecraft with BeLink installed. Click **BeLink** (bottom-left) on
@@ -66,6 +76,9 @@ BeLink signs you in with Microsoft's OAuth2 **device code flow** as a
 2. Paste your Azure **Application (client) ID** into the first field. The
    tenant defaults to `consumers`; edit it (and the scopes) only if you know
    you need to. Every edit is saved to `config/belink.json` immediately.
+   (Builds may ship with a default client ID — see
+   `BeLinkConfig.DEFAULT_CLIENT_ID` — in which case the field is pre-filled
+   and you can just click Login; a value you type here always overrides it.)
 3. Click **Login**. BeLink shows a verification link and a short code:
    open the link in a browser, enter the code (or use **Copy code**), and
    sign in with the Microsoft account that owns Minecraft, approving the
