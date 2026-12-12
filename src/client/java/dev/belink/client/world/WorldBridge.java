@@ -200,7 +200,9 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 
 	private BedrockConnectionManager manager;
 	private volatile InteractionBridge interactionBridge;
+	private volatile AttackBridge attackBridge;
 	private boolean interactionWarned;
+	private boolean attackWarned;
 
 	public void register(BedrockConnectionManager manager) {
 		this.manager = manager;
@@ -213,6 +215,7 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		bridge.setBlockDefinitionProvider(this::definitionForBlockPos);
 		this.interactionBridge = bridge;
 		manager.addListener(bridge);
+		this.attackBridge = new AttackBridge(manager, () -> runtimeEntityId, () -> ItemData.AIR);
 		ClientTickEvents.END_CLIENT_TICK.register(client -> tickMovement(client));
 	}
 
@@ -1447,6 +1450,18 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 					if (!interactionWarned) {
 						interactionWarned = true;
 						BeLink.LOGGER.warn("InteractionBridge failed: {}", e.getMessage());
+					}
+				}
+			}
+			// Entity attacks (swing animations + ITEM_USE_ON_ENTITY transactions).
+			AttackBridge attacks = attackBridge;
+			if (attacks != null) {
+				try {
+					attacks.appendTo(packet);
+				} catch (RuntimeException e) {
+					if (!attackWarned) {
+						attackWarned = true;
+						BeLink.LOGGER.warn("AttackBridge failed: {}", e.getMessage());
 					}
 				}
 			}

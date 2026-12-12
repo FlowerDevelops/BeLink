@@ -104,6 +104,8 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 
 	private final ConcurrentHashMap<Long, TrackedState> byRuntime = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<Long, Long> uniqueToRuntime = new ConcurrentHashMap<>();
+	/** Java entity id -> Bedrock runtime id, for attack targeting (see {@link #runtimeIdOf}). */
+	private static final ConcurrentHashMap<Integer, Long> runtimeByJavaId = new ConcurrentHashMap<>();
 	private final AtomicInteger nextJavaId = new AtomicInteger(1_000_000);
 	private final ConcurrentHashMap<String, AtomicInteger> firstFireLogs = new ConcurrentHashMap<>();
 	private final AtomicBoolean warnedNoConnection = new AtomicBoolean();
@@ -112,6 +114,15 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 	public void register(BedrockConnectionManager manager) {
 		manager.addListener(this);
 		ClientTickEvents.END_CLIENT_TICK.register(this::flushPending);
+	}
+
+	/** Bedrock runtime id for a spawned tracked entity, if known. Safe from any thread. */
+	public static java.util.OptionalLong runtimeIdOf(Entity entity) {
+		if (entity == null) {
+			return java.util.OptionalLong.empty();
+		}
+		Long runtimeId = runtimeByJavaId.get(entity.getId());
+		return runtimeId != null ? java.util.OptionalLong.of(runtimeId) : java.util.OptionalLong.empty();
 	}
 
 	// --- state -----------------------------------------------------------------
@@ -249,6 +260,7 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 	public void onStartGame(StartGamePacket packet) {
 		byRuntime.clear();
 		uniqueToRuntime.clear();
+		runtimeByJavaId.clear();
 		if (logFirst("startGame")) {
 			BeLink.LOGGER.info("EntityBridge: cleared tracked entities for new StartGame");
 		}
@@ -485,6 +497,9 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 			uniqueToRuntime.remove(state.uniqueId, state.runtimeId);
 		}
 		Entity entity = state.entity;
+		if (entity != null) {
+			runtimeByJavaId.remove(entity.getId(), state.runtimeId);
+		}
 		UUID uuid = state.uuid;
 		boolean isPlayer = state.isPlayer;
 		if (logFirst("removeEntity")) {
@@ -695,6 +710,7 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 		List<TrackedState> old = new ArrayList<>(byRuntime.values());
 		byRuntime.clear();
 		uniqueToRuntime.clear();
+		runtimeByJavaId.clear();
 		Minecraft mc = Minecraft.getInstance();
 		ClientPacketListener connection = mc != null ? mc.getConnection() : null;
 		List<UUID> playerUuids = new ArrayList<>();
@@ -730,12 +746,14 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 			if (entity == null) {
 				applyState(state, true);
 			} else if (entity.isRemoved()) {
+				runtimeByJavaId.remove(entity.getId(), state.runtimeId);
 				state.entity = null;
 				state.dead = true;
 			} else if (entity.level() != level) {
 				if (state.spawnedLevel != null && state.spawnedLevel != level) {
 					forgetState(state);
 				} else {
+					runtimeByJavaId.remove(entity.getId(), state.runtimeId);
 					state.entity = null;
 				}
 			}
@@ -746,6 +764,10 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 		byRuntime.remove(state.runtimeId, state);
 		if (state.uniqueId != 0) {
 			uniqueToRuntime.remove(state.uniqueId, state.runtimeId);
+		}
+		Entity entity = state.entity;
+		if (entity != null) {
+			runtimeByJavaId.remove(entity.getId(), state.runtimeId);
 		}
 		state.entity = null;
 	}
@@ -766,6 +788,7 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 				forgetState(state);
 				return;
 			}
+			runtimeByJavaId.remove(entity.getId(), state.runtimeId);
 			state.entity = null;
 			entity = null;
 		}
@@ -889,6 +912,7 @@ public final class EntityBridge implements BedrockConnectionManager.Listener {
 		level.addEntity(entity);
 		state.entity = entity;
 		state.spawnedLevel = level;
+		runtimeByJavaId.put(entity.getId(), state.runtimeId);
 		return entity;
 	}
 

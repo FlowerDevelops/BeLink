@@ -3,6 +3,7 @@ package dev.belink.client.world;
 import dev.belink.BeLink;
 import dev.belink.net.BedrockConnectionManager;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.DeathScreen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.ai.attributes.Attributes;
@@ -158,6 +159,7 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 						requestRespawnAfterApply(player, runtimeEntityId);
 					} else {
 						respawnRequested = false;
+						closeDeathScreen(mc);
 					}
 				}
 				case "minecraft:player.hunger" -> {
@@ -530,6 +532,10 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 		}
 		player.resetPos();
 		respawnRequested = false;
+		// Vanilla closes the death screen in its respawn packet handler;
+		// our fake listener never does, so close it here or the player
+		// stays stuck on it (input blocked) after a successful respawn.
+		closeDeathScreen(mc);
 		BeLink.LOGGER.info("Bedrock respawn ready (position {} {} {} applied via MovePlayer RESPAWN) wasDead={} (runtimeEntityId={})",
 			x, y, z, wasDead, runtimeEntityId);
 	}
@@ -575,6 +581,13 @@ public final class PlayerStateBridge implements BedrockConnectionManager.Listene
 			packet.setPosition(Vector3f.from((float) player.getX(), (float) player.getY(), (float) player.getZ()));
 		}
 		current.sendPacket(packet);
+	}
+
+	/** Closes the vanilla death screen if open (see applyRespawnReady). */
+	private static void closeDeathScreen(Minecraft mc) {
+		if (mc.gui != null && mc.gui.screen() instanceof DeathScreen) {
+			mc.gui.setScreen(null);
+		}
 	}
 
 	// --- Helpers -------------------------------------------------------------------------
