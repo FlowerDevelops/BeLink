@@ -281,15 +281,41 @@ public final class BedrockConnectionManager {
 		// future below — initSession (on the Netty event loop) needs it to
 		// publish the session, and blocking the event loop would stall the
 		// RakNet handshake itself.
+		String target = address.toString();
 		synchronized (this) {
 			disconnectLocked("disconnect.disconnected");
 			state = State.CONNECTING;
-			connectedAddress = address.toString();
+			connectedAddress = target;
 			statusText = "Connecting to " + connectedAddress + "…";
 			packetsReceived.set(0);
 			dimensionId = -1;
 			chunkRadius = -1;
 			eventLoopGroup = new NioEventLoopGroup(1);
+		}
+
+		// Pre-flight RakNet ping (no lock held): distinguishes "server
+		// unreachable / UDP blocked" from protocol/login failures and
+		// reports the server's advertised Bedrock protocol version.
+		String[] motd = rakNetPing(address);
+		if (motd != null) {
+			String protocol = motd.length > 2 ? motd[2] : "?";
+			String version = motd.length > 3 ? motd[3] : "?";
+			BeLink.LOGGER.info("RakNet ping {} -> edition={} motd={} protocol={} version={} players={}/{}",
+				target, motd.length > 0 ? motd[0] : "?", motd.length > 1 ? motd[1] : "?",
+				protocol, version, motd.length > 4 ? motd[4] : "?", motd.length > 5 ? motd[5] : "?");
+			try {
+				int serverProtocol = Integer.parseInt(protocol.trim());
+				int ourProtocol = Bedrock_v2259.CODEC.getProtocolVersion();
+				if (serverProtocol != ourProtocol) {
+					BeLink.LOGGER.warn("Server {} speaks Bedrock protocol {}; BeLink speaks {}. "
+						+ "The server will likely reject login with a version error.", target, serverProtocol, ourProtocol);
+					setStatus(State.CONNECTING, "Server protocol " + serverProtocol + " differs from BeLink's "
+						+ ourProtocol + " — trying anyway…");
+				}
+			} catch (NumberFormatException ignored) {
+			}
+		} else {
+			BeLink.LOGGER.warn("No RakNet response from {} (server offline, wrong port, or UDP blocked?)", target);
 		}
 
 		LoginPacket loginPacket = BedrockLogin.createLoginPacket(fullLoginChain, multiplayerToken, playFabId, keyPair, gamertag, address.toString());
@@ -320,7 +346,7 @@ public final class BedrockConnectionManager {
 		try {
 			future = bootstrap.connect(new InetSocketAddress(address.host(), address.port()));
 		} catch (RuntimeException e) {
-			fail("Could not connect to " + connectedAddress + ": " + friendlyCause(e));
+			fail("Could not connect to " + target + ": " + friendlyCause(e));
 			return;
 		}
 		future.addListener(f -> {
@@ -337,8 +363,17 @@ public final class BedrockConnectionManager {
 		} else {
 			Throwable cause = future.cause();
 			future.cancel(true);
-			String causeText = cause != null ? " (" + friendlyCause(cause) + ")" : "";
-			fail("Could not connect to " + connectedAddress + causeText + ". Is the server online and the port correct? (Bedrock default port is 19132)");
+			boolean timedOut = cause == null
+				|| cause.getClass().getSimpleName().toLowerCase(java.util.Locale.ROOT).contains("timeout")
+				|| (cause.getMessage() != null
+					&& cause.getMessage().toLowerCase(java.util.Locale.ROOT).contains("timeout"));
+			if (timedOut) {
+				fail("Could not reach " + target + " — no answer on UDP port " + address.port()
+					+ ". Is the server online, and is UDP open in the firewall? (Bedrock servers use UDP, default 19132.)");
+			} else {
+				String causeText = " (" + friendlyCause(cause) + ")";
+				fail("Could not connect to " + target + causeText + ". Is the server online and the port correct? (Bedrock default port is 19132)");
+			}
 		}
 	}
 
@@ -844,6 +879,67 @@ public final class BedrockConnectionManager {
 			fail(friendly);
 			return PacketSignal.HANDLED;
 		}
+	}
+
+	/** RakNet offline-ping magic, shared by unconnected ping/pong packets. */
+	private static final byte[] RAKNET_MAGIC = {
+		0x00, (byte) 0xFF, (byte) 0xFF, 0x00,
+		(byte) 0xFE, (byte) 0xFE, (byte) 0xFE, (byte) 0xFE,
+		(byte) 0xFD, (byte) 0xFD, (byte) 0xFD, (byte) 0xFD,
+		0x12, 0x34, 0x56, 0x78
+	};
+
+	/**
+	 * Sends RakNet unconnected pings (0x01) to the address and returns the
+	 * MOTD fields from the pong (0x1c), or {@code null} when nothing
+	 * answers. Runs synchronously; call only from background threads.
+	 * MOTD layout: edition;motd;protocol;version;players;max;...
+	 */
+	static String[] rakNetPing(ServerAddress address) {
+		try {
+			java.net.InetAddress host = java.net.InetAddress.getByName(address.host());
+			try (java.net.DatagramSocket socket = new java.net.DatagramSocket()) {
+				socket.setSoTimeout(1800);
+				for (int attempt = 0; attempt < 2; attempt++) {
+					try {
+						java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(33)
+							.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+						buffer.put((byte) 0x01);
+						buffer.putLong(System.currentTimeMillis());
+						buffer.put(RAKNET_MAGIC);
+						buffer.putLong(new java.util.Random().nextLong());
+						byte[] payload = buffer.array();
+						socket.send(new java.net.DatagramPacket(payload, payload.length, host, address.port()));
+						byte[] response = new byte[4096];
+						java.net.DatagramPacket packet = new java.net.DatagramPacket(response, response.length);
+						socket.receive(packet);
+						String[] motd = parsePongMotd(response, packet.getLength());
+						if (motd != null) {
+							return motd;
+						}
+					} catch (java.net.SocketTimeoutException e) {
+						// fall through to the retry
+					}
+				}
+			}
+		} catch (Exception e) {
+			BeLink.LOGGER.debug("RakNet ping to {} failed: {}", address, e.getMessage());
+		}
+		return null;
+	}
+
+	/** Parses an unconnected-pong MOTD string into ';'-separated fields, or null when malformed. */
+	static String[] parsePongMotd(byte[] data, int length) {
+		// id(1) + timestamp(8) + guid(8) + magic(16) = 33, then uint16 BE length.
+		if (data == null || length < 35 || data[0] != 0x1c) {
+			return null;
+		}
+		int motdLength = ((data[33] & 0xFF) << 8) | (data[34] & 0xFF);
+		if (motdLength <= 0 || 35 + motdLength > length) {
+			return null;
+		}
+		String motd = new String(data, 35, motdLength, java.nio.charset.StandardCharsets.UTF_8);
+		return motd.split(";", -1);
 	}
 
 	private static String pad(String segment) {

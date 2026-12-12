@@ -124,6 +124,29 @@ class NetClassesTest {
 		assertTrue(geometry.contains("minecraft:geometry"), geometry);
 	}
 
+	@Test
+	void parsesRakNetPongMotd() {
+		String motd = "MCPE;PowerNukkitX Server;686;1.21.0;3;20;12345;Sub;Survival;1;19132;19133;";
+		byte[] motdBytes = motd.getBytes(StandardCharsets.UTF_8);
+		byte[] pong = new byte[35 + motdBytes.length];
+		pong[0] = 0x1c;
+		pong[33] = (byte) (motdBytes.length >> 8);
+		pong[34] = (byte) motdBytes.length;
+		System.arraycopy(motdBytes, 0, pong, 35, motdBytes.length);
+
+		String[] fields = BedrockConnectionManager.parsePongMotd(pong, pong.length);
+		assertNotNull(fields);
+		assertEquals("MCPE", fields[0]);
+		assertEquals("PowerNukkitX Server", fields[1]);
+		assertEquals("686", fields[2]);
+		assertEquals("1.21.0", fields[3]);
+		assertEquals("3", fields[4]);
+
+		// Malformed inputs are rejected, not thrown.
+		assertTrue(BedrockConnectionManager.parsePongMotd(new byte[]{0x1c}, 1) == null);
+		assertTrue(BedrockConnectionManager.parsePongMotd(pong, 10) == null);
+	}
+
 	private static String pad(String segment) {
 		int remainder = segment.length() % 4;
 		return remainder == 0 ? segment : segment + "=".repeat(4 - remainder);
