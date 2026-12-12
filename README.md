@@ -35,7 +35,7 @@ against <https://fabricmc.net/develop> for 26.4: Loader 0.20.1, Fabric API
 
 ```bash
 export JAVA_HOME=/path/to/jdk-25   # any JDK 25
-./gradlew build        # builds build/libs/belink-0.4.1.jar
+./gradlew build        # builds build/libs/belink-0.4.2.jar
 ./gradlew test         # unit tests for the auth/config logic
 ./gradlew runClient    # launches a dev client
 ```
@@ -170,6 +170,9 @@ src/test/java/dev/belink/  unit tests (config, accounts, JWT/chain parsing, sign
   and its [Development Gallery](https://minecraft.wiki/w/Ore_UI/Development_Gallery).
   The panel layout follows the gallery sign-in screens. Widget code and
   logo are original. Ore UI design/textures © Mojang/Microsoft, via the wiki.
+- **Default skin geometry**: `assets/belink/skin_geometry.json` is Mojang's
+  default `geometry.humanoid.custom` model, as embedded by
+  [gophertunnel](https://github.com/Sandertv/gophertunnel) (Mojang/Microsoft).
 
 ## License
 

@@ -115,6 +115,13 @@ class NetClassesTest {
 		assertTrue(body.contains("\"PlayFabId\":\"PF123\""), body);
 		// SkinData is raw RGBA: 64*64*4 bytes -> base64 length 21848 (with padding).
 		assertTrue(body.contains("\"SkinImageWidth\":64"), body);
+		// Geometry data is the real default geometry (base64 JSON), engine version base64("0.0.0").
+		// (Assert on parsed JSON: Gson escapes '=' in the serialized form.)
+		com.google.gson.JsonObject claims = com.google.gson.JsonParser.parseString(body).getAsJsonObject();
+		assertEquals("MC4wLjA=", claims.get("SkinGeometryDataEngineVersion").getAsString());
+		String geometry = new String(Base64.getDecoder().decode(claims.get("SkinGeometryData").getAsString()),
+			java.nio.charset.StandardCharsets.UTF_8);
+		assertTrue(geometry.contains("minecraft:geometry"), geometry);
 	}
 
 	private static String pad(String segment) {

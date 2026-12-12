@@ -73,17 +73,31 @@ public final class BedrockLogin {
 		claims.addProperty("SkinImageWidth", 64);
 		claims.addProperty("SkinImageHeight", 64);
 		claims.addProperty("SkinGeometryName", "geometry.humanoid.custom");
-		claims.addProperty("SkinGeometryData", "");
-		claims.addProperty("SkinGeometryDataEngineVersion", "1.8.0");
+		claims.addProperty("SkinGeometryData", skinGeometryDataBase64());
+		// Real clients send this base64-encoded ("0.0.0"), not raw.
+		claims.addProperty("SkinGeometryDataEngineVersion",
+			Base64.getEncoder().encodeToString("0.0.0".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
 		claims.addProperty("SkinResourcePatch", skinResourcePatchBase64());
 		claims.addProperty("SkinColor", "#3FA7C4");
 		claims.addProperty("ArmSize", "wide");
 		claims.addProperty("CapeData", "");
 		claims.addProperty("CapeId", "");
+		claims.addProperty("CapeImageWidth", 0);
+		claims.addProperty("CapeImageHeight", 0);
+		claims.addProperty("CapeOnClassicSkin", false);
+		claims.add("AnimatedImageData", new JsonArray());
+		claims.addProperty("SkinAnimationData", "");
+		claims.addProperty("PlatformType", 0);
+		claims.addProperty("MemoryTier", 0);
+		claims.addProperty("MaxViewDistance", 0);
+		claims.addProperty("PartyId", "");
+		claims.addProperty("IsPartyLeader", false);
+		claims.addProperty("ProfileHash", "");
 		claims.addProperty("ThirdPartyName", gamertag == null ? "" : gamertag);
-		if (playFabId != null && !playFabId.isBlank()) {
-			claims.addProperty("PlayFabId", playFabId);
-		}
+		// Real PlayFab id when we have a multiplayer token; otherwise a random
+		// hex id, matching what unauthenticated clients send.
+		claims.addProperty("PlayFabId", playFabId != null && !playFabId.isBlank()
+			? playFabId : randomHex16());
 		claims.addProperty("UIProfile", 0);
 		claims.addProperty("CurrentInputMode", 1);
 		claims.addProperty("DefaultInputMode", 1);
@@ -127,5 +141,41 @@ public final class BedrockLogin {
 	private static String skinResourcePatchBase64() {
 		String json = "{\"geometry\":{\"default\":\"geometry.humanoid.custom\"}}";
 		return Base64.getEncoder().encodeToString(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+	}
+
+	private static String randomHex16() {
+		byte[] bytes = new byte[8];
+		new java.security.SecureRandom().nextBytes(bytes);
+		StringBuilder sb = new StringBuilder(16);
+		for (byte b : bytes) {
+			sb.append(String.format("%02x", b));
+		}
+		return sb.toString();
+	}
+
+	private static String skinGeometryDataBase64() {
+		return SkinGeometryHolder.BASE64;
+	}
+
+	/**
+	 * The default humanoid geometry JSON (Mojang's geometry.humanoid.custom,
+	 * as embedded by gophertunnel), base64-encoded for the client-data claim.
+	 * Strict servers parse this claim; an empty value makes some of them
+	 * drop the login.
+	 */
+	private static final class SkinGeometryHolder {
+		private static final String BASE64 = load();
+
+		private static String load() {
+			try (var in = BedrockLogin.class.getResourceAsStream("/assets/belink/skin_geometry.json")) {
+				if (in == null) {
+					return "";
+				}
+				byte[] bytes = in.readAllBytes();
+				return Base64.getEncoder().encodeToString(bytes);
+			} catch (Exception e) {
+				return "";
+			}
+		}
 	}
 }
