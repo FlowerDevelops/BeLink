@@ -78,6 +78,8 @@ import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket;
 import org.cloudburstmc.protocol.bedrock.packet.SubChunkPacket;
 import org.cloudburstmc.protocol.bedrock.packet.SubChunkRequestPacket;
 import org.cloudburstmc.protocol.bedrock.data.PlayerAuthInputData;
+import org.cloudburstmc.protocol.bedrock.data.definitions.BlockDefinition;
+import org.cloudburstmc.protocol.bedrock.data.definitions.SimpleBlockDefinition;
 import org.cloudburstmc.protocol.bedrock.data.inventory.ContainerSlotType;
 import org.cloudburstmc.protocol.bedrock.data.inventory.FullContainerName;
 import org.cloudburstmc.protocol.bedrock.data.inventory.ItemData;
@@ -173,7 +175,11 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 
 	// Server movement authority: teleports must be acknowledged with
 	// HANDLE_TELEPORT on subsequent auth-input packets or the server
-	// ignores our movement entirely.
+	// ignores our movement entirely. Bedrock wire positions carry the
+	// standing eye offset (+1.62) on top of feet; Java positions are
+	// feet, so every wire<->Java conversion goes through this constant.
+	// (StartGame/Respawn positions are feet already and are exempt.)
+	private static final double BEDROCK_EYE_OFFSET = 1.62;
 	private volatile int teleportAckPackets;
 	private volatile double[] pendingTeleport;
 	private boolean wasSprinting;
@@ -183,11 +189,51 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 	private final java.util.concurrent.atomic.AtomicInteger inventoryLogs = new java.util.concurrent.atomic.AtomicInteger();
 
 	private BedrockConnectionManager manager;
+	private volatile InteractionBridge interactionBridge;
+	private boolean interactionWarned;
 
 	public void register(BedrockConnectionManager manager) {
 		this.manager = manager;
 		manager.setListener(this);
+		// Block actions / inventory sync / server block updates. Registered
+		// after setListener (which resets the listener list) so all bridges
+		// receive packets.
+		InteractionBridge bridge = new InteractionBridge(manager,
+			id -> resolve(palette, id), () -> runtimeEntityId);
+		bridge.setBlockDefinitionProvider(this::definitionForBlockPos);
+		this.interactionBridge = bridge;
+		manager.addListener(bridge);
 		ClientTickEvents.END_CLIENT_TICK.register(client -> tickMovement(client));
+	}
+
+	/** Cache of Java block state -> embedded palette index for placement definitions. */
+	private final java.util.Map<BlockState, Integer> blockStatePaletteIndex =
+		new java.util.concurrent.ConcurrentHashMap<>();
+
+	private BlockDefinition definitionForBlockPos(BlockPos pos) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null || mc.level == null) {
+			return null;
+		}
+		BlockState wanted = mc.level.getBlockState(pos);
+		BlockPalette pal = palette;
+		if (pal.size() == 0) {
+			return null;
+		}
+		Integer index = blockStatePaletteIndex.computeIfAbsent(wanted, ws -> {
+			for (int i = 0; i < pal.size(); i++) {
+				if (safeTranslate(pal.states().get(i)) == ws) {
+					return i;
+				}
+			}
+			return -1;
+		});
+		if (index == null || index < 0) {
+			return null;
+		}
+		BedrockBlockState bs = pal.states().get(index);
+		int runtimeId = hashedIds ? pal.hashOf(index) : index;
+		return new SimpleBlockDefinition(bs.name(), runtimeId, org.cloudburstmc.nbt.NbtMap.EMPTY);
 	}
 
 	// --- Bedrock session callbacks (Netty threads) ------------------------------
@@ -437,19 +483,20 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		float pitch = rot != null ? rot.getX() : 0.0f;
 		float yaw = rot != null ? rot.getY() : 0.0f;
 		boolean teleport = packet.getMode() == MovePlayerPacket.Mode.TELEPORT;
+		double feetY = pos.getY() - BEDROCK_EYE_OFFSET;
 		if (teleport) {
-			pendingTeleport = new double[]{pos.getX(), pos.getY(), pos.getZ(), yaw, pitch};
+			pendingTeleport = new double[]{pos.getX(), feetY, pos.getZ(), yaw, pitch};
 			teleportAckPackets = 20;
 			if (correctionLogs.incrementAndGet() <= 5) {
-				BeLink.LOGGER.info("Server teleport to ({}, {}, {}) yaw={} pitch={} tick={}",
-					pos.getX(), pos.getY(), pos.getZ(), yaw, pitch, packet.getTick());
+				BeLink.LOGGER.info("Server teleport to ({}, {}, {}) (feet {}) yaw={} pitch={} tick={}",
+					pos.getX(), pos.getY(), pos.getZ(), feetY, yaw, pitch, packet.getTick());
 			}
 		}
 		Minecraft mc = Minecraft.getInstance();
 		if (mc == null) {
 			return;
 		}
-		double x = pos.getX(), y = pos.getY(), z = pos.getZ();
+		double x = pos.getX(), y = feetY, z = pos.getZ();
 		mc.execute(() -> applyServerMove(x, y, z, yaw, pitch, teleport));
 	}
 
@@ -485,7 +532,8 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			return;
 		}
 		Vector3f delta = packet.getDelta();
-		double x = pos.getX(), y = pos.getY(), z = pos.getZ();
+		// Correction positions are wire positions (feet + eye offset).
+		double x = pos.getX(), y = pos.getY() - BEDROCK_EYE_OFFSET, z = pos.getZ();
 		float dx = delta != null ? delta.getX() : 0.0f;
 		float dy = delta != null ? delta.getY() : 0.0f;
 		float dz = delta != null ? delta.getZ() : 0.0f;
@@ -796,6 +844,9 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			newPlayer.setDeltaMovement(net.minecraft.world.phys.Vec3.ZERO);
 			newPlayer.resetPos();
 		}
+		// Players always tick once added, but make sure the entity section
+		// is ticking even if the spawn chunk installs before/after us.
+		newLevel.onChunkLoaded(newPlayer.chunkPosition());
 		mc.gameMode.setLocalMode(gameType, null);
 		mc.options.setServerRenderDistance(8);
 		this.player = newPlayer;
@@ -1216,8 +1267,15 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 			return;
 		}
 		flushStalePartials();
+		if (authTick % 100 == 0) {
+			var currentDelta = p.getDeltaMovement();
+			BeLink.LOGGER.info("Movement diag tick={} pos=({},{},{}) delta=({},{},{}) onGround={} ticking={} sprint={} teleportAck={}",
+				authTick, p.getX(), p.getY(), p.getZ(), currentDelta.x, currentDelta.y, currentDelta.z,
+				p.onGround(), level.isTickingEntity(p), p.isSprinting(), teleportAckPackets);
+		}
 		PlayerAuthInputPacket packet = new PlayerAuthInputPacket();
-		packet.setPosition(Vector3f.from((float) p.getX(), (float) p.getY(), (float) p.getZ()));
+		// Bedrock wire position = Java feet position + standing eye offset.
+		packet.setPosition(Vector3f.from((float) p.getX(), (float) (p.getY() + BEDROCK_EYE_OFFSET), (float) p.getZ()));
 		// Rotation is (pitch, yaw, headYaw).
 		packet.setRotation(Vector3f.from(p.getXRot(), p.getYRot(), p.getYRot()));
 		var delta = p.getDeltaMovement();
@@ -1303,6 +1361,19 @@ public final class WorldBridge implements BedrockConnectionManager.Listener {
 		packet.setTick(authTick++);
 		BedrockConnectionManager mgr = manager;
 		if (mgr != null) {
+			// Block break/place actions, hotbar sync and drop detection
+			// piggyback on this auth-input packet (render thread).
+			InteractionBridge bridge = interactionBridge;
+			if (bridge != null) {
+				try {
+					bridge.appendTo(packet);
+				} catch (RuntimeException e) {
+					if (!interactionWarned) {
+						interactionWarned = true;
+						BeLink.LOGGER.warn("InteractionBridge failed: {}", e.getMessage());
+					}
+				}
+			}
 			mgr.sendPacket(packet);
 			if (!sentInitialized) {
 				// Vanilla clients send these right after StartGame: the

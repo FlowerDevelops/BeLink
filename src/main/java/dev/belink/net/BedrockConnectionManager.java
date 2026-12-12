@@ -40,6 +40,20 @@ import org.cloudburstmc.protocol.bedrock.packet.PlayerHotbarPacket;
 import org.cloudburstmc.protocol.bedrock.packet.MovePlayerPacket;
 import org.cloudburstmc.protocol.bedrock.packet.CorrectPlayerMovePredictionPacket;
 import org.cloudburstmc.protocol.bedrock.packet.SetEntityMotionPacket;
+import org.cloudburstmc.protocol.bedrock.packet.AddEntityPacket;
+import org.cloudburstmc.protocol.bedrock.packet.AddPlayerPacket;
+import org.cloudburstmc.protocol.bedrock.packet.MoveEntityAbsolutePacket;
+import org.cloudburstmc.protocol.bedrock.packet.MoveEntityDeltaPacket;
+import org.cloudburstmc.protocol.bedrock.packet.SetEntityDataPacket;
+import org.cloudburstmc.protocol.bedrock.packet.RemoveEntityPacket;
+import org.cloudburstmc.protocol.bedrock.packet.AnimatePacket;
+import org.cloudburstmc.protocol.bedrock.packet.UpdateBlockPacket;
+import org.cloudburstmc.protocol.bedrock.packet.UpdateAttributesPacket;
+import org.cloudburstmc.protocol.bedrock.packet.UpdateAbilitiesPacket;
+import org.cloudburstmc.protocol.bedrock.packet.UpdatePlayerGameTypePacket;
+import org.cloudburstmc.protocol.bedrock.packet.TextPacket;
+import org.cloudburstmc.protocol.bedrock.packet.RespawnPacket;
+import org.cloudburstmc.protocol.bedrock.packet.UpdateAdventureSettingsPacket;
 import org.cloudburstmc.protocol.bedrock.data.EncodingSettings;
 import org.cloudburstmc.protocol.bedrock.data.definitions.BlockDefinition;
 import org.cloudburstmc.protocol.bedrock.data.definitions.ItemDefinition;
@@ -105,14 +119,85 @@ public final class BedrockConnectionManager {
 		default void onPlayerHotbar(PlayerHotbarPacket packet) {
 		}
 
+		default void onAddEntity(AddEntityPacket packet) {
+		}
+
+		default void onAddPlayer(AddPlayerPacket packet) {
+		}
+
+		default void onMoveEntityAbsolute(MoveEntityAbsolutePacket packet) {
+		}
+
+		default void onMoveEntityDelta(MoveEntityDeltaPacket packet) {
+		}
+
+		default void onSetEntityData(SetEntityDataPacket packet) {
+		}
+
+		default void onRemoveEntity(RemoveEntityPacket packet) {
+		}
+
+		default void onAnimate(AnimatePacket packet) {
+		}
+
+		default void onUpdateBlock(UpdateBlockPacket packet) {
+		}
+
+		default void onUpdateAttributes(UpdateAttributesPacket packet) {
+		}
+
+		default void onUpdateAbilities(UpdateAbilitiesPacket packet) {
+		}
+
+		default void onUpdatePlayerGameType(UpdatePlayerGameTypePacket packet) {
+		}
+
+		default void onText(TextPacket packet) {
+		}
+
+		default void onRespawn(RespawnPacket packet) {
+		}
+
+		default void onUpdateAdventureSettings(UpdateAdventureSettingsPacket packet) {
+		}
+
 		default void onDisconnect(String reason) {
 		}
 	}
 
-	private volatile Listener listener;
+	private final List<Listener> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
 
+	/**
+	 * Replaces all registered listeners with the given one (legacy
+	 * single-listener behavior: {@code WorldBridge.register} calls this).
+	 */
 	public void setListener(Listener listener) {
-		this.listener = listener;
+		listeners.clear();
+		if (listener != null) {
+			listeners.add(listener);
+		}
+	}
+
+	/** Adds an additional listener; every registered listener receives every packet. */
+	public void addListener(Listener listener) {
+		if (listener != null && !listeners.contains(listener)) {
+			listeners.add(listener);
+		}
+	}
+
+	public void removeListener(Listener listener) {
+		listeners.remove(listener);
+	}
+
+	/** Invokes {@code action} on every registered listener, isolating failures. */
+	private void forEachListener(java.util.function.Consumer<Listener> action) {
+		for (Listener l : listeners) {
+			try {
+				action.accept(l);
+			} catch (RuntimeException e) {
+				BeLink.LOGGER.warn("Listener failed: {}", e.getMessage());
+			}
+		}
 	}
 
 	public enum State {
@@ -309,14 +394,8 @@ public final class BedrockConnectionManager {
 		disconnectLocked("disconnect.disconnected");
 		state = State.DISCONNECTED;
 		statusText = friendly;
-		Listener l = listener;
-		if (l != null) {
-			try {
-				l.onDisconnect(friendly);
-			} catch (RuntimeException e) {
-				BeLink.LOGGER.warn("Disconnect listener failed: {}", e.getMessage());
-			}
-		}
+		String disconnectReason = friendly;
+		forEachListener(l -> l.onDisconnect(disconnectReason));
 	}
 
 	private void setStatus(State newState, String text) {
@@ -526,14 +605,7 @@ public final class BedrockConnectionManager {
 			setStatus(State.IN_GAME, "Connected to " + connectedAddress + " — world translation coming in a later milestone.");
 			BeLink.LOGGER.info("StartGame from {}: dimension={}, gamemode={}, seed={}",
 				connectedAddress, packet.getDimensionId(), packet.getPlayerGameType(), packet.getSeed());
-			Listener l = listener;
-			if (l != null) {
-				try {
-					l.onStartGame(packet);
-				} catch (RuntimeException e) {
-					BeLink.LOGGER.warn("StartGame listener failed: {}", e.getMessage());
-				}
-			}
+			forEachListener(l -> l.onStartGame(packet));
 			return PacketSignal.HANDLED;
 		}
 
@@ -600,14 +672,7 @@ public final class BedrockConnectionManager {
 					packet.getChunkX(), packet.getChunkZ(), n, packet.isRequestSubChunks(),
 					packet.getSubChunkLimit(), packet.getSubChunksLength(), packet.getDimension());
 			}
-			Listener l = listener;
-			if (l != null) {
-				try {
-					l.onLevelChunk(packet);
-				} catch (RuntimeException e) {
-					BeLink.LOGGER.warn("LevelChunk listener failed: {}", e.getMessage());
-				}
-			}
+			forEachListener(l -> l.onLevelChunk(packet));
 			return PacketSignal.HANDLED;
 		}
 
@@ -621,74 +686,143 @@ public final class BedrockConnectionManager {
 					n, packet.getCenterPosition(), packet.getSubChunks() == null ? -1 : packet.getSubChunks().size(),
 					packet.getDimension(), packet.isCacheEnabled());
 			}
-			Listener l = listener;
-			if (l != null) {
-				try {
-					l.onSubChunkPacket(packet);
-				} catch (RuntimeException e) {
-					BeLink.LOGGER.warn("SubChunk listener failed: {}", e.getMessage());
-				}
-			}
+			forEachListener(l -> l.onSubChunkPacket(packet));
 			return PacketSignal.HANDLED;
 		}
 
-		private void notifyListener(Runnable action) {
-			Listener l = listener;
-			if (l == null) {
-				return;
-			}
-			try {
-				action.run();
-			} catch (RuntimeException e) {
-				BeLink.LOGGER.warn("Listener failed: {}", e.getMessage());
-			}
+		private void notifyListener(java.util.function.Consumer<Listener> action) {
+			forEachListener(action);
 		}
 
 		@Override
 		public PacketSignal handle(MovePlayerPacket packet) {
-			notifyListener(() -> listener.onMovePlayer(packet));
+			notifyListener(l -> l.onMovePlayer(packet));
 			return PacketSignal.HANDLED;
 		}
 
 		@Override
 		public PacketSignal handle(CorrectPlayerMovePredictionPacket packet) {
-			notifyListener(() -> listener.onCorrectPlayerMovePrediction(packet));
+			notifyListener(l -> l.onCorrectPlayerMovePrediction(packet));
 			return PacketSignal.HANDLED;
 		}
 
 		@Override
 		public PacketSignal handle(SetEntityMotionPacket packet) {
-			notifyListener(() -> listener.onSetEntityMotion(packet));
+			notifyListener(l -> l.onSetEntityMotion(packet));
 			return PacketSignal.HANDLED;
 		}
 
 		@Override
 		public PacketSignal handle(InventoryContentPacket packet) {
-			notifyListener(() -> listener.onInventoryContent(packet));
+			notifyListener(l -> l.onInventoryContent(packet));
 			return PacketSignal.HANDLED;
 		}
 
 		@Override
 		public PacketSignal handle(InventorySlotPacket packet) {
-			notifyListener(() -> listener.onInventorySlot(packet));
+			notifyListener(l -> l.onInventorySlot(packet));
 			return PacketSignal.HANDLED;
 		}
 
 		@Override
 		public PacketSignal handle(MobEquipmentPacket packet) {
-			notifyListener(() -> listener.onMobEquipment(packet));
+			notifyListener(l -> l.onMobEquipment(packet));
 			return PacketSignal.HANDLED;
 		}
 
 		@Override
 		public PacketSignal handle(MobArmorEquipmentPacket packet) {
-			notifyListener(() -> listener.onMobArmorEquipment(packet));
+			notifyListener(l -> l.onMobArmorEquipment(packet));
 			return PacketSignal.HANDLED;
 		}
 
 		@Override
 		public PacketSignal handle(PlayerHotbarPacket packet) {
-			notifyListener(() -> listener.onPlayerHotbar(packet));
+			notifyListener(l -> l.onPlayerHotbar(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(AddEntityPacket packet) {
+			notifyListener(l -> l.onAddEntity(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(AddPlayerPacket packet) {
+			notifyListener(l -> l.onAddPlayer(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(MoveEntityAbsolutePacket packet) {
+			notifyListener(l -> l.onMoveEntityAbsolute(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(MoveEntityDeltaPacket packet) {
+			notifyListener(l -> l.onMoveEntityDelta(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(SetEntityDataPacket packet) {
+			notifyListener(l -> l.onSetEntityData(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(RemoveEntityPacket packet) {
+			notifyListener(l -> l.onRemoveEntity(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(AnimatePacket packet) {
+			notifyListener(l -> l.onAnimate(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(UpdateBlockPacket packet) {
+			notifyListener(l -> l.onUpdateBlock(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(UpdateAttributesPacket packet) {
+			notifyListener(l -> l.onUpdateAttributes(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(UpdateAbilitiesPacket packet) {
+			notifyListener(l -> l.onUpdateAbilities(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(UpdatePlayerGameTypePacket packet) {
+			notifyListener(l -> l.onUpdatePlayerGameType(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(TextPacket packet) {
+			notifyListener(l -> l.onText(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(RespawnPacket packet) {
+			notifyListener(l -> l.onRespawn(packet));
+			return PacketSignal.HANDLED;
+		}
+
+		@Override
+		public PacketSignal handle(UpdateAdventureSettingsPacket packet) {
+			notifyListener(l -> l.onUpdateAdventureSettings(packet));
 			return PacketSignal.HANDLED;
 		}
 
