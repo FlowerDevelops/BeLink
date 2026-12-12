@@ -49,6 +49,29 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@code sourceName} set to {@code playerName} as a best-effort mirror.</p>
  */
 public final class ChatCommandBridge {
+	/** Sender abstraction so packet construction is unit-testable without a live session. */
+	public interface Sender {
+		void send(org.cloudburstmc.protocol.bedrock.packet.BedrockPacket packet);
+	}
+
+	/** Builds and sends the Bedrock chat/command packet via the given sender. */
+	public static boolean sendChat(Sender sender, long localRuntimeEntityId,
+		java.util.UUID playerUuid, String playerName, String rawMessage) {
+		if (sender == null || rawMessage == null || rawMessage.isBlank()) {
+			return false;
+		}
+		try {
+			if (rawMessage.startsWith("/")) {
+				return sendCommand(sender, localRuntimeEntityId, playerUuid, rawMessage);
+			}
+			return sendPlainChat(sender, playerName, rawMessage);
+		} catch (RuntimeException e) {
+			warnOnce(rawMessage.startsWith("/") ? "command-send-failed" : "chat-send-failed",
+				"Failed to build/send Bedrock {}: {}",
+				rawMessage.startsWith("/") ? "command" : "chat", e.getMessage());
+			return false;
+		}
+	}
 
 	/**
 	 * {@link CommandRequestPacket} version field value.
@@ -94,29 +117,15 @@ public final class ChatCommandBridge {
 	 */
 	public static boolean sendChat(BedrockConnectionManager manager, long localRuntimeEntityId,
 		UUID playerUuid, String playerName, String rawMessage) {
-		if (rawMessage == null || rawMessage.isBlank()) {
-			return false;
-		}
 		if (manager == null) {
 			warnOnce("no-manager",
 				"ChatCommandBridge called with no BedrockConnectionManager; chat/command dropped");
 			return false;
 		}
-		try {
-			if (rawMessage.startsWith("/")) {
-				return sendCommand(manager, localRuntimeEntityId, playerUuid, rawMessage);
-			}
-			return sendPlainChat(manager, playerName, rawMessage);
-		} catch (RuntimeException e) {
-			// Construction/serialization failures must never reach the chat screen.
-			warnOnce(rawMessage.startsWith("/") ? "command-send-failed" : "chat-send-failed",
-				"Failed to build/send Bedrock {}: {}",
-				rawMessage.startsWith("/") ? "command" : "chat", e.getMessage());
-			return false;
-		}
+		return sendChat((Sender) manager::sendPacket, localRuntimeEntityId, playerUuid, playerName, rawMessage);
 	}
 
-	private static boolean sendCommand(BedrockConnectionManager manager, long localRuntimeEntityId,
+	private static boolean sendCommand(Sender sender, long localRuntimeEntityId,
 		UUID playerUuid, String rawMessage) {
 		if (playerUuid == null) {
 			warnOnce("command-no-uuid",
@@ -134,12 +143,12 @@ public final class ChatCommandBridge {
 		packet.setCommandOriginData(origin);
 		packet.setInternal(false);
 		packet.setVersion(COMMAND_REQUEST_VERSION);
-		manager.sendPacket(packet);
+		sender.send(packet);
 		BeLink.LOGGER.debug("Sent Bedrock command: {}", truncate(rawMessage));
 		return true;
 	}
 
-	private static boolean sendPlainChat(BedrockConnectionManager manager, String playerName, String rawMessage) {
+	private static boolean sendPlainChat(Sender sender, String playerName, String rawMessage) {
 		TextPacket packet = new TextPacket();
 		packet.setType(TextPacket.Type.CHAT);
 		packet.setSourceName(playerName != null ? playerName : "");
@@ -151,7 +160,7 @@ public final class ChatCommandBridge {
 		packet.setXuid("");
 		packet.setPlatformChatId("");
 		packet.setFilteredMessage("");
-		manager.sendPacket(packet);
+		sender.send(packet);
 		BeLink.LOGGER.debug("Sent Bedrock chat: {}", truncate(rawMessage));
 		return true;
 	}

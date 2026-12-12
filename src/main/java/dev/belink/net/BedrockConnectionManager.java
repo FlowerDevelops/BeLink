@@ -376,7 +376,7 @@ public final class BedrockConnectionManager {
 			bootstrap.option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 15_000);
 			bootstrap.option(NetherChannelOption.NETHER_CLIENT_HANDSHAKE_TIMEOUT_MS, 15_000);
 			bootstrap.option(NetherChannelOption.NETHER_CLIENT_MAX_HANDSHAKE_ATTEMPTS, 1);
-			OperatorIdentity identity = createClientIdentity(keyPair, multiplayerToken);
+			OperatorIdentity identity = createClientIdentity(keyPair, multiplayerToken, gamertag, fullLoginChain);
 			if (identity != null) {
 				bootstrap.option(NetherChannelOption.NETHER_CLIENT_IDENTITY, identity);
 			}
@@ -446,7 +446,8 @@ public final class BedrockConnectionManager {
 	 * connection. Prefers the retail multiplayer token issued for our login
 	 * key pair; falls back to a freshly generated operator identity.
 	 */
-	private static OperatorIdentity createClientIdentity(BedrockKeyPair keyPair, String multiplayerToken) {
+	private static OperatorIdentity createClientIdentity(BedrockKeyPair keyPair, String multiplayerToken,
+		String gamertag, List<String> fullLoginChain) {
 		try {
 			if (multiplayerToken != null && !multiplayerToken.isBlank() && keyPair != null) {
 				return OperatorIdentity.fromToken(
@@ -454,12 +455,43 @@ public final class BedrockConnectionManager {
 					multiplayerToken,
 					"https://authorization.franchise.minecraft-services.net/");
 			}
-			BeLink.LOGGER.warn("No multiplayer token for NetherNet identity; using a generated operator identity (validating servers may refuse)");
-			return OperatorIdentity.generate("BeLink");
+			// No retail token: present a per-player operator assertion instead.
+			// A bare generate() token has no exp claim and is rejected even by
+			// TokenTrust.ANY servers; forPlayer adds expiry + xid/xname claims.
+			String xuid = extractXuid(fullLoginChain);
+			BeLink.LOGGER.warn("No multiplayer token for NetherNet identity; using generated per-player operator identity (validating servers may refuse)");
+			return OperatorIdentity.generate("BeLink")
+				.forPlayer(xuid.isBlank() ? gamertag : xuid, gamertag);
 		} catch (Exception e) {
 			BeLink.LOGGER.warn("Could not create NetherNet client identity: {}", e.getMessage());
 			return null;
 		}
+	}
+
+	/** Extracts extraData.XUID from the identity JWT in the login chain, or "" when absent. */
+	private static String extractXuid(List<String> fullLoginChain) {
+		if (fullLoginChain == null) {
+			return "";
+		}
+		for (String jwt : fullLoginChain) {
+			try {
+				String[] parts = jwt.split("\\.");
+				if (parts.length != 3) {
+					continue;
+				}
+				JsonObject payload = JsonParser.parseString(new String(
+					Base64.getUrlDecoder().decode(pad(parts[1])), java.nio.charset.StandardCharsets.UTF_8))
+					.getAsJsonObject();
+				if (payload.has("extraData") && payload.get("extraData").isJsonObject()) {
+					JsonObject extra = payload.getAsJsonObject("extraData");
+					if (extra.has("XUID") && extra.get("XUID").isJsonPrimitive()) {
+						return extra.get("XUID").getAsString();
+					}
+				}
+			} catch (RuntimeException ignored) {
+			}
+		}
+		return "";
 	}
 
 	/** Disconnects (if connected) and releases the event loop. Safe to call repeatedly. */
@@ -557,6 +589,26 @@ public final class BedrockConnectionManager {
 				session.getPeer().getCodecHelper().setEncodingSettings(EncodingSettings.CLIENT);
 			} catch (RuntimeException e) {
 				BeLink.LOGGER.warn("Could not raise codec list limit: {}", e.getMessage());
+			}
+			// Pre-install embedded block definitions so packets arriving in
+			// the same batch as StartGame (e.g. InventoryContent) decode
+			// instead of NPE-ing on a null registry before the StartGame
+			// handler runs. Hashed keying matches all current servers
+			// (BDS/PNX/CubeCraft); StartGame re-installs authoritatively.
+			try {
+				var helper = session.getPeer().getCodecHelper();
+				if (helper.getBlockDefinitions() == null) {
+					helper.setBlockDefinitions(SimpleDefinitionRegistry
+						.<BlockDefinition>builder()
+						.addAll(BlockPalette.embedded().toBlockDefinitions(true))
+						.build());
+				}
+				if (helper.getItemDefinitions() == null) {
+					helper.setItemDefinitions(
+						SimpleDefinitionRegistry.<ItemDefinition>builder().build());
+				}
+			} catch (RuntimeException e) {
+				BeLink.LOGGER.debug("Could not pre-install block definitions: {}", e.getMessage());
 			}
 		}
 

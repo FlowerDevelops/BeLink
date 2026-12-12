@@ -1,0 +1,76 @@
+[client] transport=raknet port=19199 expectedMode=embedded serverLog=/home/flower/BeLink/testing/server.log offset=862
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::allocateMemory has been called by io.netty.util.internal.PlatformDependent0$2 (file:/home/flower/.gradle/caches/modules-2/files-2.1/io.netty/netty-common/4.1.130.Final/d4a1809fd03b560c82f7e35228e524fed96926f3/netty-common-4.1.130.Final.jar)
+WARNING: Please consider reporting this to the maintainers of class io.netty.util.internal.PlatformDependent0$2
+WARNING: sun.misc.Unsafe::allocateMemory will be removed in a future release
+21:18:15.256 INFO  belink - RakNet ping 127.0.0.1:19199 -> edition=MCPE motd=BeLink Test protocol=2259 version= players=0/20
+21:18:15.905 INFO  belink - Bedrock session created for 127.0.0.1:19199 (transportConnected=false)
+21:18:16.104 INFO  belink - Loaded embedded Bedrock block palette (23960 states)
+21:18:16.158 INFO  belink - RakNet connect future complete: success=true cause=null
+21:18:16.160 INFO  belink - Sent network-settings request to 127.0.0.1:19199 (protocol 2259)
+21:18:16.198 INFO  belink - Sent Bedrock login to 127.0.0.1:19199
+21:18:16.985 INFO  belink - Installed 23960 block definitions (hashed=true)
+21:18:16.985 INFO  belink - StartGame from 127.0.0.1:19199: dimension=0, gamemode=SURVIVAL, seed=42
+[client] onStartGame runtime=4242 dim=0 hashed=true pos=(0.5, 64.0, 0.5) paletteSize=-1
+21:18:16.994 INFO  belink - Inbound ItemComponentPacket (first) 
+21:18:16.995 INFO  belink - Installed 3 item definitions from ItemComponentPacket
+CHECK transport-connect+startgame PASS transport=raknet latch=true state=IN_GAME status=Connected to 127.0.0.1:19199 — world translation coming in a later milestone.
+CHECK state-in-game PASS state=IN_GAME status=Connected to 127.0.0.1:19199 — world translation coming in a later milestone. runtime=4242 hashed=true
+CHECK network-settings-server PASS transport=raknet
+CHECK login-handshake-server PASS transport=raknet
+21:18:17.006 INFO  belink - Inbound AvailableCommandsPacket (first)  AvailableCommandsPacket(commands=[CommandData(
+    name=gamemode
+    description=
+    flags=[]
+    permission=ANY
+    aliases=CommandEnumData(name=gamemodeAliases, values={}, isSoft=false)
+    subcommands=[]
+    overloads=[
+        ...
+[client] onAvailableCommands=[gamemode, say]
+21:18:17.008 INFO  belink - Inbound InventoryContentPacket (first)  InventoryContentPacket(contents=[BaseItemData(definition=SimpleItemDefinition(identifier=minecraft:stone, runtimeId=1, version=LEGACY, componentBased=false, componentData={}), damage=0, count=3, tag=null, canPlace=[], canBreak=[], blockingT...
+[client] onInventoryContent container=0 slots=36 slot0=minecraft:stonex3
+21:18:17.018 INFO  belink - Inbound LevelChunkPacket (first) 
+21:18:17.018 INFO  belink - LevelChunkPacket received (-1, -1) #1 requestSubChunks=false subChunkLimit=0 subChunksLength=24 dim=0 cachingEnabled=false blobIds=0 dataBytes=1301
+[client] onLevelChunk #1 (-1,-1) skeleton=false limit=0 subLen=24
+21:18:17.022 INFO  belink - LevelChunkPacket received (-1, 0) #2 requestSubChunks=false subChunkLimit=0 subChunksLength=24 dim=0 cachingEnabled=false blobIds=0 dataBytes=1301
+[client] onLevelChunk #2 (-1,0) skeleton=false limit=0 subLen=24
+21:18:17.023 INFO  belink - LevelChunkPacket received (-1, 1) #3 requestSubChunks=false subChunkLimit=0 subChunksLength=24 dim=0 cachingEnabled=false blobIds=0 dataBytes=1301
+[client] onLevelChunk #3 (-1,1) skeleton=false limit=0 subLen=24
+[client] onLevelChunk #4 (0,-1) skeleton=false limit=0 subLen=24
+[client] onLevelChunk #5 (0,0) skeleton=false limit=0 subLen=24
+[client] onLevelChunk #6 (0,1) skeleton=false limit=0 subLen=24
+[client] onLevelChunk #7 (1,-1) skeleton=false limit=0 subLen=24
+[client] onLevelChunk #8 (1,0) skeleton=false limit=0 subLen=24
+[client] onLevelChunk #9 (1,1) skeleton=false limit=0 subLen=24
+21:18:17.033 INFO  belink - Inbound MovePlayerPacket (first)  MovePlayerPacket(runtimeEntityId=4242, position=(0.5, 64.0, 0.5), rotation=(0.0, 0.0, 0.0), mode=TELEPORT, onGround=true, ridingRuntimeEntityId=0, teleportationCause=UNKNOWN, entityType=0, tick=0)
+[client] onMovePlayer mode=TELEPORT pos=(0.5, 64.0, 0.5) tick=0
+21:18:17.036 INFO  belink - Inbound ChunkRadiusUpdatedPacket (first)  ChunkRadiusUpdatedPacket(radius=8)
+21:18:17.036 INFO  belink - Server granted chunk radius 8
+CHECK chunk-mode-embedded PASS levelChunks=9 skeletonChunks=0 subChunkPackets=0 subSuccessEntries=0 decodedGrass=true embedded runtimeId=-567203660 resolved=minecraft:grass_block paletteSize=23960
+CHECK chunk-grass-decode PASS embedded runtimeId=-567203660 resolved=minecraft:grass_block paletteSize=23960
+CHECK inventory-slot0-stone-x3 PASS latch=true container=0 slot0=minecraft:stonex3
+CHECK available-commands PASS commands=[gamemode, say]
+CHECK auth-input-server-sees PASS transport=raknet
+[client] ChatCommandBridge.sendChat(/gamemode creative)=true
+CHECK command-sent PASS ChatCommandBridge-or-manual
+21:18:17.236 INFO  belink - Inbound TextPacket (first)  TextPacket(type=SYSTEM, sourceName=null, message=Gamemode set (fake), parameters=[], needsTranslation=false, xuid=, platformChatId=, filteredMessage=, queue=false)
+[client] onText type=SYSTEM msg=Gamemode set (fake)
+CHECK command-received-server PASS server log ASSERT command
+[client] ChatCommandBridge.sendChat(/die)=true
+[client] /die sent=true
+21:18:17.374 INFO  belink - Inbound SetHealthPacket (first)  SetHealthPacket(health=0)
+[client] onSetHealth=0
+[client] sent RespawnPacket CLIENT_READY
+CHECK die-sethealth-zero PASS healthZeroLatch=true texts=[SYSTEM:Gamemode set (fake)]
+21:18:17.381 INFO  belink - Inbound UpdateAttributesPacket (first)  UpdateAttributesPacket(runtimeEntityId=4242, attributes=[AttributeData(name=minecraft:health, minimum=0.0, maximum=20.0, value=0.0, defaultMinimum=0.0, defaultMaximum=20.0, defaultValue=20.0, modifiers=[])], tick=100)
+21:18:17.395 INFO  belink - Inbound RespawnPacket (first)  RespawnPacket(position=(0.5, 64.0, 0.5), state=SERVER_READY, runtimeEntityId=4242)
+[client] onRespawn state=SERVER_READY pos=(0.5, 64.0, 0.5) runtime=4242
+[client] sent PlayerAction RESPAWN
+[client] onMovePlayer mode=RESPAWN pos=(0.5, 64.0, 0.5) tick=101
+CHECK respawn-server-ready-local PASS states=[SERVER_READY] moveModes=[TELEPORT] sawRespawnMove=false
+CHECK respawn-client-ready-server PASS transport=raknet
+CHECK respawn-action-server PASS PlayerActionPacket RESPAWN
+CHECK respawn-handle-teleport-server PASS HANDLE_TELEPORT auth flag after respawn
+CHECK respawn-move-local PASS moveModes=[TELEPORT, RESPAWN]
+RESULT transport=raknet mode=embedded PASS checks=17 failed=[] packets=26 levelChunks=9 subChunks=0 state=IN_GAME
