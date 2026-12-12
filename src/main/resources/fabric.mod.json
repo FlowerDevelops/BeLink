@@ -1,0 +1,24 @@
+{
+	"schemaVersion": 1,
+	"id": "belink",
+	"version": "${version}",
+	"name": "BeLink",
+	"description": "Join Bedrock Edition servers from Java Edition, by embedding the CloudburstMC Protocol libraries and translating packets inside the mod. No external proxy.",
+	"authors": [
+		"BeLink contributors"
+	],
+	"license": "MIT",
+	"icon": "assets/belink/icon.png",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"dev.belink.client.BeLinkClient"
+		]
+	},
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.4",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}

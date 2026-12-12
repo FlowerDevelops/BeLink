@@ -1,0 +1,49 @@
+package dev.belink.net;
+
+import org.cloudburstmc.protocol.bedrock.codec.BedrockCodec;
+import org.cloudburstmc.protocol.bedrock.codec.v2259.Bedrock_v2259;
+
+/**
+ * The embedded CloudburstMC Protocol library, as bundled (jar-in-jar) with
+ * the mod.
+ *
+ * <p>Milestone 1 is authentication and menu UI only: packet translation, the
+ * RakNet connection and world handling arrive in later milestones. This class
+ * exists so the dependency is exercised at compile time and its availability
+ * can be reported at startup, instead of surprising us on the first real
+ * connection attempt. Access is lazy and failure-tolerant: merely reporting
+ * availability must never crash client startup.</p>
+ */
+public final class BedrockProtocolInfo {
+	private BedrockProtocolInfo() {
+	}
+
+	private static final class Holder {
+		private static final BedrockCodec LATEST_CODEC = Bedrock_v2259.CODEC;
+	}
+
+	/** The newest Bedrock codec shipped in the bundled Cloudburst version, or {@code null} if unavailable. */
+	public static BedrockCodec latestCodec() {
+		try {
+			return Holder.LATEST_CODEC;
+		} catch (LinkageError | RuntimeException e) {
+			return null;
+		}
+	}
+
+	/** Protocol version of the latest bundled codec, or {@code -1} if unavailable. */
+	public static int latestProtocolVersion() {
+		BedrockCodec codec = latestCodec();
+		return codec != null ? codec.getProtocolVersion() : -1;
+	}
+
+	/** True when the Cloudburst connection classes are loadable. */
+	public static boolean isAvailable() {
+		try {
+			Class.forName("org.cloudburstmc.protocol.bedrock.BedrockClientSession");
+			return latestCodec() != null;
+		} catch (ClassNotFoundException | LinkageError e) {
+			return false;
+		}
+	}
+}

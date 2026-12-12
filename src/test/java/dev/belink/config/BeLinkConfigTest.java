@@ -1,0 +1,56 @@
+package dev.belink.config;
+
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class BeLinkConfigTest {
+	@Test
+	void defaultsToConsumersTenantAndXboxScopes() {
+		BeLinkConfig config = new BeLinkConfig();
+		assertEquals("consumers", config.getTenant());
+		assertEquals(List.of("XboxLive.signin", "offline_access"), config.getScopes());
+		assertEquals("XboxLive.signin offline_access", config.scopeString());
+		assertFalse(config.hasClientId());
+	}
+
+	@Test
+	void missingClientIdIsFriendlyValidationError() {
+		BeLinkConfig config = new BeLinkConfig();
+		String error = config.validationError();
+		assertNotNull(error);
+		assertTrue(error.contains("client ID"), error);
+		assertTrue(error.contains("Allow public client flows"), error);
+	}
+
+	@Test
+	void validClientIdPasses() {
+		BeLinkConfig config = new BeLinkConfig();
+		config.setClientId("  00000000-0000-0000-0000-000000000000  ");
+		assertTrue(config.hasClientId());
+		assertNull(config.validationError());
+		assertEquals("00000000-0000-0000-0000-000000000000", config.getClientId());
+	}
+
+	@Test
+	void scopesParseFromEditableText() {
+		BeLinkConfig config = new BeLinkConfig();
+		config.setScopesFromText("XboxLive.signin,  offline_access   extra.scope");
+		assertEquals(List.of("XboxLive.signin", "offline_access", "extra.scope"), config.getScopes());
+		config.setScopesFromText("   ");
+		assertEquals(BeLinkConfig.DEFAULT_SCOPES, config.getScopes());
+	}
+
+	@Test
+	void jsonRoundTrip() {
+		BeLinkConfig config = new BeLinkConfig("abc-123", "mytenant.example.com", List.of("XboxLive.signin", "offline_access"));
+		BeLinkConfig parsed = BeLinkConfig.fromJson(config.toJson());
+		assertEquals(config, parsed);
+	}
+}
